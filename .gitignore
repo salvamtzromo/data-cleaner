@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# ydata-profiling / Streamlit artifacts
+*.html
+.streamlit/secrets.toml
+
+# Data — keep the folder, ignore real user files (they may be sensitive/large).
+# Sample fixtures are force-added below.
+data/*
+!data/.gitkeep
+!data/samples/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets
+.env

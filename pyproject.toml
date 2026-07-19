@@ -1,0 +1,28 @@
+# Makes `src/data_cleaner` importable as `data_cleaner` from tests, the
+# notebook, and app.py — without messing with sys.path.
+#
+# One-time setup after creating your virtualenv:
+#     pip install -r requirements.txt
+#     pip install -e .        # installs this package in "editable" mode
+#
+# "Editable" means edits to the source files take effect immediately, no
+# reinstall needed. The src/ layout (package under src/, not at the root) is a
+# deliberate convention: it forces you to import the *installed* package, so
+# your tests exercise what users actually get.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "data-cleaner"
+version = "0.0.1"
+description = "Deterministic-first CSV/Excel cleaning tool with an AI assist for genuine judgment calls."
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.setuptools.packages.find]
+where = ["src"]

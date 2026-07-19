@@ -1,0 +1,25 @@
+row_id,date,note
+1,2026-01-15,clean ISO
+2,2026/03/22,clean year-first slashes
+3,"Apr 3, 2026",clean month abbreviation
+4,"April 20, 2026",clean full month name
+5,15 Jan 2026,clean day-month(abbr)-year
+6,3 April 2026,clean day-Month-year
+7,03/04/2026,genuinely ambiguous numeric (3 and 4 both <=12)
+8,01/02/2026,genuinely ambiguous numeric
+9,11/09/2026,genuinely ambiguous numeric
+10,13/04/2026,forces dayfirst (13 cannot be a month)
+11,04/25/2026,forces monthfirst (25 cannot be a month) -- contradicts row 10
+12,4-3-26,ambiguous numeric with dashes and 2-digit year
+13,20-11-2026,forces dayfirst with dashes (20 cannot be a month)
+14,07/19/2026,forces monthfirst (19 cannot be a month)
+15,N/A,plain garbage
+16,,blank value
+17,13/13/2026,both parts >12 -- invalid either way
+18,2026-13-45,ISO-shaped but invalid calendar date (month 13 day 45)
+19,"Febtember 5, 2026",typo'd month name
+20,31/02/2026,ambiguous-shaped but calendar-invalid (Feb 31st does not exist)
+21,2026-02-30,ISO-shaped but invalid calendar date (Feb 30th does not exist)
+22,03.04.2026,dot-separated -- format we have not implemented support for
+23,2026-04-03,clean ISO
+24,"Sept 9, 2026",nonstandard month abbreviation ("Sept" not "Sep")
