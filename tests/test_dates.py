@@ -7,6 +7,9 @@ unparseable value. These map directly to the scenarios explored in
 explore.ipynb before this function was written.
 """
 
+import datetime as dt
+
+import numpy as np
 import pandas as pd
 
 from data_cleaner.dates import standardize_dates
@@ -148,6 +151,81 @@ def test_calendar_invalid_dates_are_flagged_not_corrupted():
 
     assert list(result.row_status) == ["unparseable", "unparseable"]
     assert result.standardized.isna().all()
+
+
+# --- Excel-originated values (added after a real .xlsx failed on ~40% of a
+#     date column). A real Excel date cell is read by pandas as a Timestamp
+#     and, once stringified by the loader, arrives here as "YYYY-MM-DD HH:MM:SS".
+
+
+def test_excel_datetime_strings_are_standardized_to_the_date():
+    # Exactly what read_raw produces for real Excel date cells: an ISO date
+    # with a midnight time appended. The time is discarded; the date survives.
+    dates = pd.Series([
+        "2026-01-15 00:00:00",
+        "2026-03-22 00:00:00.000000",  # with fractional seconds
+        "2026-04-03T14:30:00",         # ISO 'T' separator + a real time
+    ])
+    result = standardize_dates(dates)
+
+    assert list(result.standardized) == ["2026-01-15", "2026-03-22", "2026-04-03"]
+    assert list(result.row_status) == ["ok", "ok", "ok"]
+    assert result.column_order == "not_applicable"  # year-first, no ambiguity
+
+
+def test_native_datetime_objects_are_standardized_directly():
+    # A date column that reached us un-stringified (e.g. straight from
+    # pd.read_excel) contains real temporal objects, not strings.
+    dates = pd.Series([
+        dt.date(2026, 5, 6),
+        dt.datetime(2026, 7, 8, 9, 30),
+        pd.Timestamp("2026-09-10"),
+        np.datetime64("2026-11-12"),
+    ])
+    result = standardize_dates(dates)
+
+    assert list(result.standardized) == [
+        "2026-05-06", "2026-07-08", "2026-09-10", "2026-11-12",
+    ]
+    assert list(result.row_status) == ["ok", "ok", "ok", "ok"]
+
+
+def test_excel_dates_mix_with_text_without_breaking_order_inference():
+    # Real files mix Excel date cells with typed text. The datetime cells are
+    # year-first (unambiguous) and must NOT interfere with resolving the
+    # day/month order of the numeric text values around them.
+    dates = pd.Series([
+        "2026-01-15 00:00:00",  # Excel cell
+        "13/04/2026",           # text, forces dayfirst
+        "01/02/2026",           # text, ambiguous alone
+    ])
+    result = standardize_dates(dates)
+
+    assert result.column_order == "dayfirst"
+    assert list(result.standardized) == ["2026-01-15", "2026-04-13", "2026-02-01"]
+    assert list(result.row_status) == ["ok", "ok", "ok"]
+
+
+def test_calendar_invalid_excel_datetime_is_still_flagged():
+    # The date part is validated even with a time attached — an impossible
+    # date must not slip through just because it has "00:00:00" on the end.
+    dates = pd.Series(["2026-13-45 00:00:00"])
+    result = standardize_dates(dates)
+
+    assert list(result.row_status) == ["unparseable"]
+    assert result.standardized.isna().all()
+
+
+def test_bare_number_is_not_guessed_as_an_excel_serial():
+    # An integer like 45678 could be an Excel serial date OR a real quantity.
+    # It is indistinguishable, so it must be flagged, never silently converted
+    # — that would be exactly the kind of guess this module refuses to make.
+    dates = pd.Series([45678, "2026-01-15 00:00:00"])
+    result = standardize_dates(dates)
+
+    assert result.row_status.iloc[0] == "unparseable"
+    assert pd.isna(result.standardized.iloc[0])
+    assert result.row_status.iloc[1] == "ok"  # the real date cell still parses
 
 
 # --- force_order: applying a human's day-first/month-first decision ---

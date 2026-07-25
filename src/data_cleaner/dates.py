@@ -16,10 +16,12 @@ DETERMINISTIC BY DESIGN:
 
 from __future__ import annotations
 
+import datetime as _dt
 import re
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 # Formats that carry NO day/month ambiguity: the year comes first, or the
@@ -50,6 +52,17 @@ _MONTH_SYNONYMS = {
 # e.g. "03/04/2026", "4-3-26", "03.04.2026" — but NOT "2026-04-03" (year has
 # 4 digits and comes first, so it never matches this pattern).
 _AMBIGUOUS_NUMERIC = re.compile(r"^\s*(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\s*$")
+
+# A year-first ISO date, optionally followed by a time component. This is what
+# a real Excel *date cell* looks like after it has been read by pandas (as a
+# Timestamp) and then stringified: "2026-01-15 00:00:00". The time part (space
+# or 'T' separator, optional seconds/fractions/timezone) is captured but
+# discarded — this feature standardizes to the DATE. Year-first means there is
+# no day/month ambiguity, so this is safe to treat as unambiguous.
+_ISO_DATETIME = re.compile(
+    r"^\s*(\d{4})-(\d{1,2})-(\d{1,2})"
+    r"(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[+-]\d{2}:?\d{2}|Z)?)?\s*$"
+)
 
 
 @dataclass
@@ -114,6 +127,23 @@ def standardize_dates(
       4. Anything that still can't be parsed is flagged, never dropped and
          never silently turned into an invented date.
 
+    Excel-originated values (why this matters in practice): a real Excel *date
+    cell* is read by pandas as a Timestamp, and once the loader stringifies the
+    column it becomes "2026-01-15 00:00:00" — an ISO date with a midnight time
+    tacked on. That extra " 00:00:00" is not in the recognized format list, so
+    every such value used to be flagged unparseable (this was ~40% of a real
+    file). Two additions fix that WITHOUT weakening any guarantee:
+      - Native date/datetime/Timestamp objects (a column that reached us
+        un-stringified) are formatted directly — a real date object has no
+        day/month ambiguity to resolve.
+      - ISO-date-with-optional-time STRINGS are parsed to their (year-first,
+        unambiguous) date part; the time is discarded, since this feature
+        standardizes to the date.
+    Deliberately NOT handled: a bare number like 45678 (a raw Excel serial).
+    An integer is indistinguishable from a real quantity, so converting it to a
+    date would be precisely the silent guess this function exists to avoid — it
+    is left flagged instead.
+
     A known, deliberate trade-off (found by stress-testing against a real
     messy file, not just crafted unit tests): column_order is ONE verdict
     for the whole column. If even one pair of values contradicts each other
@@ -163,9 +193,18 @@ def standardize_dates(
     ambiguous_pairs: list[tuple[int, int]] = []
 
     for idx, raw in dates.items():
-        if pd.isna(raw) or str(raw).strip() == "":
+        if _is_blank(raw):
             standardized[idx] = pd.NA
             row_status[idx] = "unparseable"
+            continue
+
+        # A native date/datetime object (e.g. a column that reached us straight
+        # from pd.read_excel without being stringified). No day/month ambiguity
+        # exists in a real date object, so format it directly.
+        native = _coerce_native_date(raw)
+        if native is not None:
+            standardized[idx] = native
+            row_status[idx] = "ok"
             continue
 
         text = str(raw).strip()
@@ -248,6 +287,42 @@ def _infer_order(numeric_pairs: list[tuple[int, int]]) -> str:
     return "ambiguous"
 
 
+def _is_blank(value) -> bool:
+    """True for real nulls (NaN/NaT/None) and empty/whitespace-only strings."""
+    if value is None:
+        return True
+    # pd.isna raises/returns array for some types; guard to scalars we expect.
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return isinstance(value, str) and value.strip() == ""
+
+
+def _coerce_native_date(value) -> Optional[str]:
+    """Return an ISO date string if `value` is a native date/datetime, else None.
+
+    Covers datetime.date, datetime.datetime, pandas.Timestamp (a subclass of
+    datetime.date) and numpy.datetime64 — i.e. genuine temporal objects that a
+    real date column can contain when it hasn't been stringified. These carry no
+    day/month ambiguity, so they are converted directly.
+
+    Deliberately does NOT convert plain numbers (int/float). A bare Excel serial
+    like 45678 is indistinguishable from a real quantity of 45678, so treating
+    it as a date would be exactly the kind of silent guess this module refuses
+    to make; such values fall through and are flagged instead.
+    """
+    if isinstance(value, bool):
+        return None  # bool is an int subclass; never a date
+    if isinstance(value, _dt.date):  # date / datetime / pd.Timestamp
+        return pd.Timestamp(value).strftime("%Y-%m-%d")
+    if isinstance(value, np.datetime64):
+        ts = pd.Timestamp(value)
+        return None if pd.isna(ts) else ts.strftime("%Y-%m-%d")
+    return None
+
+
 def _try_unambiguous(text: str) -> Optional[str]:
     """Try every order-independent format; return an ISO string or None."""
     text = _normalize_month_synonyms(text)
@@ -256,7 +331,25 @@ def _try_unambiguous(text: str) -> Optional[str]:
             return pd.to_datetime(text, format=fmt).strftime("%Y-%m-%d")
         except (ValueError, TypeError):
             continue
-    return None
+    return _try_datetime_string(text)
+
+
+def _try_datetime_string(text: str) -> Optional[str]:
+    """Parse an ISO date with an optional trailing time; return date-only ISO.
+
+    This is what a real Excel date cell becomes once pandas has read it as a
+    Timestamp and it has been stringified: "2026-01-15 00:00:00". The date part
+    is year-first (unambiguous) and the time is discarded. The calendar date is
+    validated, so an impossible value like "2026-13-45 00:00:00" still fails.
+    """
+    match = _ISO_DATETIME.match(text)
+    if not match:
+        return None
+    year, month, day = (int(g) for g in match.groups())
+    try:
+        return pd.Timestamp(year=year, month=month, day=day).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        return None
 
 
 def _normalize_month_synonyms(text: str) -> str:

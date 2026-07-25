@@ -8,9 +8,6 @@ streamlit>=1.30      # the web app that wraps the cleaning pipeline
 # Fuzzy entity matching (deterministic, fast, C-backed)
 rapidfuzz>=3.0       # string similarity scoring for "Acme Inc" vs "ACME"
 
-# Automated data profiling / diagnosis
-ydata-profiling>=4.6 # one-call statistical report of a messy DataFrame
-
 # Exploration / prototyping
 jupyterlab>=4.0      # runs explore.ipynb
 

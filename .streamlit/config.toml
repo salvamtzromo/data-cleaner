@@ -1,0 +1,49 @@
+# Native Streamlit theme (no CSS). A modern, professional SaaS aesthetic
+# (Linear / Vercel / Stripe family): a soft cool-grey canvas with white,
+# softly-rounded, subtly-bordered cards, one confident indigo accent, and a
+# clear typographic scale. Light-only by design (no [theme.dark] block).
+
+[theme]
+base = "light"
+
+# --- Color -------------------------------------------------------------------
+primaryColor = "#4f46e5"              # indigo-600 — the single accent
+backgroundColor = "#eceef4"           # soft cool-grey canvas so white widgets lift
+secondaryBackgroundColor = "#ffffff"  # white — inputs/dataframes pop off the canvas
+textColor = "#1e2333"                 # deep slate, softer than pure black
+linkColor = "#4f46e5"
+linkUnderline = false
+borderColor = "#dde1ec"               # cool-grey hairline that defines the cards
+codeBackgroundColor = "#eceef4"
+
+# Status palette — deliberately distinct so a decision that needs the user
+# never reads like routine info.
+greenColor = "#0e9f6e"                # success / done
+orangeColor = "#e07b00"               # needs-your-input (amber, clearly warmer)
+redColor = "#e5484d"                  # blocking errors
+grayColor = "#6b7280"                 # muted / optional
+
+# --- Shape -------------------------------------------------------------------
+baseRadius = "12px"                   # gently rounded cards & widgets
+buttonRadius = "10px"
+showSidebarBorder = true
+showWidgetBorder = true
+
+# --- Typography (Inter, with a clear size/weight hierarchy) ------------------
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+baseFontSize = 15
+baseFontWeight = 400
+headingFontSizes = ["34px", "23px", "18px", "16px", "14px", "13px"]
+headingFontWeights = [800, 700, 650, 600, 600, 600]
+
+# --- Dataframes --------------------------------------------------------------
+dataframeHeaderBackgroundColor = "#f3f4f9"
+dataframeBorderColor = "#dde1ec"
+
+# --- Sidebar: white surface, its own border for separation -------------------
+[theme.sidebar]
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f4f9"
+borderColor = "#dde1ec"
+textColor = "#1e2333"
+primaryColor = "#4f46e5"

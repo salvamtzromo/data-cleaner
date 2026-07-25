@@ -1,23 +1,24 @@
-"""app.py — Streamlit UI wrapping the cleaning pipeline (Layer 2).
+"""app.py — Streamlit UI for the data-cleaning pipeline.
 
-WHAT THIS VERSION DOES (four steps, end to end):
-    1. Upload a CSV or Excel file.
-    2. Diagnose it with the three deterministic modules we built in Layer 1
-       (missing.find_missing, duplicates.find_duplicates,
-       dates.standardize_dates), showing what's wrong column by column.
-    3. Where a fix needs human judgment (which day/month order a date column
-       uses; whether/how to remove duplicate rows), ask the user. Nothing is
-       changed without their input.
-    4. Let the user download the cleaned file plus a plain-English report.
+STRUCTURE (visual/organizational — the cleaning logic lives in src/data_cleaner):
+- A sidebar lists the steps (Upload → Header → Missing → Duplicates → Dates →
+  Entity matching → Cleaned result → Activity log & download) as buttons with a
+  status icon each, so you can see at a glance what still needs attention and
+  jump straight to any available step. Steps whose prerequisites aren't met yet
+  (e.g. before the header is confirmed) are shown locked.
+- Only the selected step renders in the main area.
 
-DELIBERATELY NOT IN THIS VERSION (later layers): fuzzy entity matching, the
-audit trail, and missing-value *filling* (missing values are diagnosed and
-reported here, but filling is a separate human-approved step for later).
-
-This file stays a THIN presentation layer: every actual data decision is made
-by the tested functions in src/data_cleaner. The UI only collects a file,
-shows their structured results, gathers the user's choices, and feeds those
-choices back into the same functions (e.g. standardize_dates(force_order=...)).
+HOW STATE FLOWS (important, because navigation resets widget values):
+- Streamlit clears a widget's value when its section isn't rendered. So every
+  DECISION is mirrored into a persistent store, `st.session_state.dec`, via each
+  widget's on_change callback. Widgets are seeded back from that store when their
+  section is shown again.
+- `compute()` runs every rerun and rebuilds the ENTIRE pipeline (detections +
+  cleaned file + audit log + report) purely from `dec` + the uploaded data. It
+  never reads widgets. This is what makes the result, audit log, and report an
+  exact reflection of the decisions currently in effect, regardless of which
+  section you're viewing. The audit trail and report content are unchanged from
+  before — only the presentation is reorganized.
 
 RUN LOCALLY:
     source .venv/bin/activate
@@ -29,11 +30,22 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+from dataclasses import dataclass
 from typing import Optional
 
 import pandas as pd
 import streamlit as st
 
+from data_cleaner.audit import (
+    ACTION_DATE,
+    ACTION_DUPLICATES,
+    ACTION_ENTITY,
+    ACTION_HEADER,
+    ACTION_MISSING,
+    ACTION_RESULT,
+    ACTION_SOURCE,
+    AuditLog,
+)
 from data_cleaner.dates import standardize_dates
 from data_cleaner.duplicates import find_duplicates
 from data_cleaner.entity_matching import (
@@ -45,78 +57,74 @@ from data_cleaner.entity_matching import (
 )
 from data_cleaner.ingest import ingest, read_raw
 from data_cleaner.missing import find_missing
+from data_cleaner.report import build_report
 
-# Radio labels for the day/month choice, mapped to what standardize_dates wants.
+# --- Small constants -------------------------------------------------------- #
 _UNDECIDED = "Not yet decided"
 _ORDER_LABELS = {
     "Day-first — 03/04 = 3 April (DD/MM/YYYY)": "dayfirst",
     "Month-first — 03/04 = March 4 (MM/DD/YYYY)": "monthfirst",
 }
-
-# Column-name hints used only to PRE-SELECT likely date columns. The user can
-# always override the selection; this is a convenience, not a decision.
 _DATE_NAME_HINTS = ("date", "day", "dob", "time", "_at", "created", "updated")
+
+# Step identifiers, their labels, and the icons shown in the sidebar.
+STEP_UPLOAD = "upload"
+STEP_HEADER = "header"
+STEP_MISSING = "missing"
+STEP_DUPES = "duplicates"
+STEP_DATES = "dates"
+STEP_ENTITY = "entity"
+STEP_RESULT = "result"
+STEP_LOG = "log"
+
+STEP_LABELS = {
+    STEP_UPLOAD: "Upload",
+    STEP_HEADER: "Header & junk removal",
+    STEP_MISSING: "Missing values",
+    STEP_DUPES: "Duplicates",
+    STEP_DATES: "Dates",
+    STEP_ENTITY: "Entity matching",
+    STEP_RESULT: "Cleaned result",
+    STEP_LOG: "Activity log & download",
+}
+STEP_ORDER = list(STEP_LABELS.keys())
+
+# Status values and how each renders (sidebar button icon + main-area badge).
+STATUS_LOCKED = "locked"
+STATUS_TODO = "todo"          # available, nothing done yet / optional
+STATUS_ATTENTION = "attention"  # a decision is waiting for the user
+STATUS_DONE = "done"
+
+STATUS_ICON = {
+    STATUS_LOCKED: ":material/lock:",
+    STATUS_TODO: ":material/radio_button_unchecked:",
+    STATUS_ATTENTION: ":material/error:",
+    STATUS_DONE: ":material/check_circle:",
+}
+STATUS_BADGE = {
+    STATUS_TODO: ("Optional", "gray", ":material/radio_button_unchecked:"),
+    STATUS_ATTENTION: ("Needs your input", "orange", ":material/error:"),
+    STATUS_DONE: ("Done", "green", ":material/check_circle:"),
+}
 
 
 # --------------------------------------------------------------------------- #
-# Helpers (loading / conversion / report). Kept above the page flow so the
-# main body below reads as a straightforward top-to-bottom script.
+# Cached / pure helpers
 # --------------------------------------------------------------------------- #
 
 @st.cache_data(show_spinner=False)
 def read_raw_cached(data: bytes, filename: str) -> pd.DataFrame:
-    """Cached wrapper around ingest.read_raw.
-
-    Returns the header-LESS raw grid (every row is data at this point). Header
-    detection happens in step 0 below, before any cleaning. Reads everything
-    as strings with no automatic NaN conversion so our own detectors — not
-    pandas — decide what counts as missing/junk.
-    """
+    """Read uploaded bytes into the header-less raw grid (see ingest.read_raw)."""
     return read_raw(data, filename)
 
 
-def resolve_anthropic_api_key() -> Optional[str]:
-    """Find the Anthropic API key: st.secrets first, then the OS environment.
-
-    Priority order matches Streamlit convention: `.streamlit/secrets.toml`
-    (per-deployment config, e.g. on Streamlit Community Cloud) takes
-    precedence over a shell-level ANTHROPIC_API_KEY, since secrets.toml is
-    the more specific, app-scoped source. Neither is required — if both are
-    absent this returns None and the AI toggle degrades gracefully (see the
-    entity-matching section below).
-
-    secrets.toml is never read as a file directly; `st.secrets` is Streamlit's
-    own accessor, which simply returns {} when no secrets.toml exists — so
-    this is safe to call whether or not the file is present.
-    """
-    try:
-        key = st.secrets.get("ANTHROPIC_API_KEY")
-        if key:
-            return key
-    except Exception:
-        pass  # no secrets.toml at all — st.secrets access can raise; ignore
-    return os.environ.get("ANTHROPIC_API_KEY")
-
-
 def file_identity(data: bytes, filename: str) -> str:
-    """A stable identity for the uploaded file (name + content hash).
-
-    Used to detect "the user uploaded a different file" so we can reset any
-    header-row choice they confirmed for the PREVIOUS file. Without this, a
-    header manually confirmed for file A would silently keep being applied
-    to an unrelated file B that happens to need a different header row (or
-    doesn't have that many rows at all).
-    """
+    """Stable identity for an upload, so a new file resets prior decisions."""
     return f"{filename}:{hashlib.md5(data).hexdigest()}"
 
 
-def suggest_date_columns(df: pd.DataFrame) -> list[str]:
-    """Pre-select columns whose NAME hints they hold dates (user can change)."""
-    return [
-        col
-        for col in df.columns
-        if any(hint in str(col).lower() for hint in _DATE_NAME_HINTS)
-    ]
+def suggest_date_columns(df: pd.DataFrame) -> list:
+    return [c for c in df.columns if any(h in str(c).lower() for h in _DATE_NAME_HINTS)]
 
 
 def to_csv_bytes(df: pd.DataFrame) -> bytes:
@@ -130,605 +138,798 @@ def to_excel_bytes(df: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
-def build_report(
-    filename: str,
-    original_shape: tuple[int, int],
-    ingest_result,
-    missing_report,
-    dup_result,
-    dup_strategy: str,
-    dup_removed: int,
-    date_outcomes: dict,
-    entity_summary: dict,
-    final_shape: tuple[int, int],
-) -> str:
-    """Assemble a plain-English Markdown report of findings and changes.
+def resolve_anthropic_api_key() -> Optional[str]:
+    """Anthropic key from st.secrets first, then the OS environment."""
+    try:
+        key = st.secrets.get("ANTHROPIC_API_KEY")
+        if key:
+            return key
+    except Exception:
+        pass
+    return os.environ.get("ANTHROPIC_API_KEY")
 
-    Note: this lives here in the UI layer for now. Once Layer 4 adds the
-    audit trail, report generation should move into report.py and be driven
-    by recorded change-events rather than rebuilt from the diagnosis.
+
+def default_decisions() -> dict:
+    """Every user decision lives here so it survives section navigation."""
+    return {
+        "active_step": STEP_UPLOAD,
+        "dup_scope": "Full row (all columns)",
+        "dup_subset": [],
+        "dup_strategy_label": "Do not remove — report only",
+        "date_cols": None,  # seeded from the data the first time it's known
+        "date_order": {},   # column -> order label
+        # Entity matching now supports MULTIPLE columns, like dates. Merge
+        # decisions are stored per column so switching which column you review
+        # never discards decisions on another. Each dict is keyed
+        # {column_name: {group_or_pair_index: value}}.
+        "entity_cols": [],           # columns selected for entity matching
+        "entity_high_merge": {},     # {column: {group index -> bool}}
+        "entity_high_canon": {},     # {column: {group index -> canonical value}}
+        "entity_amb_merge": {},      # {column: {pair index -> bool}}
+        "entity_amb_canon": {},      # {column: {pair index -> canonical value}}
+        "use_ai": False,
+    }
+
+
+def sync(store_key: str):
+    """on_change callback: mirror a widget's value into the decision store."""
+    st.session_state.dec[store_key] = st.session_state[f"w_{store_key}"]
+
+
+def sync_map(store_key: str, subkey):
+    """on_change callback for per-item widgets (keyed by column/group index)."""
+    st.session_state.dec[store_key][subkey] = st.session_state[f"w_{store_key}_{subkey}"]
+
+
+def sync_date_cols():
+    """Multiselect on_change for date columns.
+
+    Also purges the stored order decision (and its widget state) for any
+    column that was just REMOVED from the selection — otherwise the decision
+    lingers in dec["date_order"] and silently resurfaces, unasked, the moment
+    the user re-adds that column later. Columns that remain selected are left
+    completely untouched.
     """
-    lines: list[str] = []
-    lines.append(f"# Data-cleaning report — {filename}")
-    lines.append("")
-    lines.append(
-        f"Raw file: **{original_shape[0]} rows × {original_shape[1]} columns** "
-        "(before header detection)."
+    new_cols = st.session_state["w_date_cols"]
+    old_cols = st.session_state.dec["date_cols"] or []
+    st.session_state.dec["date_cols"] = new_cols
+    for col in set(old_cols) - set(new_cols):
+        st.session_state.dec["date_order"].pop(col, None)
+        st.session_state.pop(f"w_date_order_{col}", None)
+
+
+def reset_date_order(col: str):
+    """Undo a chosen day/month order for one column, reverting it to pending.
+
+    Deletes BOTH the stored decision and the radio widget's own session_state
+    entry. Deleting only the decision isn't enough: Streamlit widgets keep
+    their last value in session_state across reruns regardless of dec, so the
+    radio would keep showing the old choice instead of resetting to "Not yet
+    decided". Only this column's entries are touched — dup/entity decisions
+    and every other date column's order are untouched, same isolation
+    already used for entity-matching decisions.
+    """
+    st.session_state.dec["date_order"].pop(col, None)
+    st.session_state.pop(f"w_date_order_{col}", None)
+
+
+def sync_entity_item(store_key: str, col: str, index: int):
+    """on_change for a per-column entity widget, keyed {column: {index: value}}.
+
+    Writing under the column's own sub-dict is what keeps decisions on one
+    column independent of every other column the user reviews.
+    """
+    wk = f"w_{store_key}_{col}_{index}"
+    st.session_state.dec[store_key].setdefault(col, {})[index] = st.session_state[wk]
+
+
+def sync_amb_merge(col: str, j: int):
+    """The per-column ambiguous 'Merge them / Keep separate' radio -> bool."""
+    wk = f"w_entity_amb_merge_ui_{col}_{j}"
+    st.session_state.dec["entity_amb_merge"].setdefault(col, {})[j] = (
+        st.session_state[wk] == "Merge them"
     )
-    lines.append("")
-
-    # Header / junk (step 0) ----------------------------------------------
-    lines.append("## Header & junk detection")
-    lines.append(
-        f"Header located on raw row **{ingest_result.header_row}**. "
-        f"Removed **{len(ingest_result.dropped_metadata)}** metadata row(s) "
-        f"above it and **{len(ingest_result.dropped_junk)}** junk row(s) "
-        "(blank separators / subtotal-total summary rows) from within the data."
-    )
-    if ingest_result.dropped_junk:
-        lines.append("")
-        for idx, reason in ingest_result.dropped_junk:
-            lines.append(f"- Raw row {idx}: {reason}")
-    lines.append("")
-
-    # Missing values -------------------------------------------------------
-    lines.append("## Missing values")
-    total_missing = missing_report.total_missing
-    if total_missing == 0:
-        lines.append("No missing values detected.")
-    else:
-        n_rows = len(missing_report.rows_with_missing)
-        lines.append(
-            f"Detected **{total_missing}** missing values across "
-            f"**{n_rows}** row(s). Counted as missing: true blanks, empty or "
-            "whitespace-only text, and placeholders like `N/A`, `none`, `-`."
-        )
-        lines.append("")
-        lines.append("| Column | Missing | % |")
-        lines.append("| --- | ---: | ---: |")
-        for col, row in missing_report.column_summary.iterrows():
-            if row["missing_count"] > 0:
-                lines.append(
-                    f"| {col} | {int(row['missing_count'])} | "
-                    f"{row['missing_percent']}% |"
-                )
-        lines.append("")
-        lines.append(
-            "_Missing values were reported only — none were filled or dropped "
-            "in this version._"
-        )
-    lines.append("")
-
-    # Duplicates -----------------------------------------------------------
-    lines.append("## Duplicate rows")
-    scope = "all columns" if dup_result.subset is None else ", ".join(dup_result.subset)
-    if dup_result.duplicate_count == 0:
-        lines.append(f"No duplicate rows detected (comparing {scope}).")
-    else:
-        lines.append(
-            f"Detected **{dup_result.duplicate_count}** row(s) in "
-            f"**{len(dup_result.groups)}** group(s), comparing {scope} "
-            "(whitespace and letter-casing ignored for comparison)."
-        )
-        if dup_strategy == "none":
-            lines.append("")
-            lines.append("Decision: **kept all rows** (nothing removed).")
-        else:
-            kept = "first" if dup_strategy == "first" else "last"
-            lines.append("")
-            lines.append(
-                f"Decision: kept the **{kept}** row of each group; "
-                f"removed **{dup_removed}** duplicate row(s)."
-            )
-    lines.append("")
-
-    # Dates ----------------------------------------------------------------
-    lines.append("## Date standardization")
-    if not date_outcomes:
-        lines.append("No columns were selected for date standardization.")
-    else:
-        for col, info in date_outcomes.items():
-            lines.append(f"### `{col}`")
-            if info["status"] == "pending":
-                lines.append(
-                    "**Left unchanged** — the column is order-ambiguous and no "
-                    "day/month order was chosen, so nothing was guessed."
-                )
-            else:
-                # Both "standardized" (order needed a human decision) and
-                # "clean" (order was already unambiguous) columns can still
-                # contain values that failed to parse for OTHER reasons (an
-                # unrecognized format, a typo, a calendar-invalid date). That
-                # count must be reported either way — it has nothing to do
-                # with whether the order itself was ambiguous, and burying it
-                # in only one of the two branches is exactly how a real
-                # unparsed value like "Apr 15 2026" used to go unreported.
-                prefix = (
-                    f"Order used: **{info['order']}**. "
-                    if info["status"] == "standardized"
-                    else ""
-                )
-                if info["flagged"]:
-                    tail = (
-                        f"; **{info['flagged']}** value(s) could not be parsed "
-                        "and were left unchanged for review."
-                    )
-                else:
-                    tail = (
-                        " (order unambiguous)."
-                        if info["status"] == "clean"
-                        else "."
-                    )
-                lines.append(
-                    f"{prefix}Standardized **{info['ok']}** value(s) to "
-                    f"`YYYY-MM-DD`{tail}"
-                )
-            lines.append("")
-
-    # Entity matching ------------------------------------------------------
-    lines.append("## Fuzzy entity matching")
-    if not entity_summary.get("column"):
-        lines.append("Not run (no column selected).")
-    else:
-        merged = entity_summary["high_merged"] + entity_summary["ambiguous_merged"]
-        lines.append(
-            f"Scanned column `{entity_summary['column']}`. Merged "
-            f"**{entity_summary['high_merged']}** high-confidence group(s) and "
-            f"**{entity_summary['ambiguous_merged']}** ambiguous pair(s) — "
-            f"{merged} merge decision(s) total, all user-confirmed."
-        )
-    lines.append("")
-
-    lines.append("## Result")
-    lines.append(
-        f"Cleaned file: **{final_shape[0]} rows × {final_shape[1]} columns**."
-    )
-    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #
-# Page flow
+# The pipeline: rebuild everything from decisions + data (no widgets read here)
 # --------------------------------------------------------------------------- #
 
-st.set_page_config(page_title="Data Cleaner", layout="wide")
-st.title("🧹 Data Cleaner")
-st.caption(
-    "Upload a messy CSV/Excel file → see what's wrong → decide the judgment "
-    "calls → download the cleaned file and a report. Nothing is changed "
-    "without your input."
-)
+@dataclass
+class Pipeline:
+    missing_report: object
+    dup_result: object
+    dup_scope_label: str
+    dup_drop_idx: list
+    dup_removed: int
+    dup_strategy: str
+    date_results: list  # list of dicts: column, status, order, ok, flagged, applied
+    entity_matches_by_col: dict  # column -> EntityMatchResult (for the selected cols)
+    entity_columns: list         # selected columns actually present in the data
+    cleaned: pd.DataFrame
+    audit: AuditLog
+    report: str
 
-uploaded = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx"])
-if uploaded is None:
-    st.info("Upload a file to begin. Try `data/samples/messy_dates.csv`.")
-    st.stop()
 
-raw_grid = read_raw_cached(uploaded.getvalue(), uploaded.name)
-
-# --- 0 · Locate the real header & strip junk (runs BEFORE any diagnosis) --- #
-st.subheader("0 · Header & junk detection")
-
-# A NEW file must not inherit a header choice confirmed for a DIFFERENT file
-# (wrong row number, or a row that doesn't even exist in the new file).
-current_key = file_identity(uploaded.getvalue(), uploaded.name)
-if st.session_state.get("ingest_file_key") != current_key:
-    st.session_state["ingest_file_key"] = current_key
-    st.session_state["confirmed_header_row"] = None
-
-auto = ingest(raw_grid)
-
-if st.session_state["confirmed_header_row"] is not None:
-    # A header choice was confirmed by a button click on some EARLIER rerun.
-    # st.button() itself only returns True on the exact rerun it was clicked
-    # on — it resets to False on every subsequent rerun (e.g. the ones
-    # triggered by picking a date column further down the page). Reading the
-    # confirmation back out of session_state, instead of re-checking the
-    # button's return value, is what makes it survive later interactions.
-    ingest_result = ingest(
-        raw_grid, header_row=st.session_state["confirmed_header_row"]
+def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str) -> Pipeline:
+    """Rebuild the full pipeline from the current decisions. Pure w.r.t. widgets."""
+    raw_df = ingest_result.data
+    audit = AuditLog()
+    audit.record(
+        ACTION_SOURCE,
+        f"Loaded `{filename}` ({raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns, raw).",
+        filename=filename, rows=raw_grid.shape[0], cols=raw_grid.shape[1],
     )
-    st.success(
-        f"Header confirmed on row {ingest_result.header_row}. "
-        f"Kept {len(ingest_result.data)} data row(s)."
-    )
-    if st.button("Change header row"):
-        st.session_state["confirmed_header_row"] = None
-        st.rerun()
-
-elif auto.needs_user_input:
-    # Don't guess: show the top of the raw file and let the user pick.
-    st.warning(auto.message)
-    st.caption("Here are the first rows exactly as uploaded (row numbers on the left):")
-    st.dataframe(raw_grid.head(15), width="stretch")
-    header_choice = st.number_input(
-        "Which row is the header? (0-based, matching the numbers above)",
-        min_value=0,
-        max_value=len(raw_grid) - 1,
-        value=0,
-        step=1,
-        key="header_choice_ambiguous",
-    )
-    if st.button("Use this row as the header"):
-        # Persist the decision itself, not just this run's button click, so
-        # it survives every later rerun this session — see the comment above.
-        st.session_state["confirmed_header_row"] = int(header_choice)
-        st.rerun()
-    st.stop()  # nothing downstream runs until the user confirms
-
-else:
-    # Confident auto-detection — but still let the user override it. This
-    # path uses only value-holding widgets (checkbox/number_input), which
-    # Streamlit already rehydrates from session_state on every rerun on its
-    # own, so — unlike the button-gated path above — nothing extra is needed
-    # here for the live preview to survive later interactions.
-    st.success(auto.message)
-    override = st.checkbox(
-        "The header looks wrong — let me pick it myself",
-        key="header_override_checkbox",
-    )
-    if override:
-        st.dataframe(raw_grid.head(15), width="stretch")
-        header_choice = st.number_input(
-            "Which row is the header? (0-based)",
-            min_value=0,
-            max_value=len(raw_grid) - 1,
-            value=int(auto.header_row),
-            step=1,
-            key="header_override_input",
-        )
-        if st.button("Confirm this header row"):
-            st.session_state["confirmed_header_row"] = int(header_choice)
-            st.rerun()
-        # Live preview of the override, even before the user clicks confirm.
-        ingest_result = ingest(raw_grid, header_row=int(header_choice))
-    else:
-        ingest_result = auto
-
-raw_df = ingest_result.data
-
-# Show exactly what was discarded, so nothing is removed invisibly.
-if ingest_result.dropped_metadata or ingest_result.dropped_junk:
-    with st.expander(
-        f"Removed {len(ingest_result.dropped_metadata)} metadata row(s) and "
-        f"{len(ingest_result.dropped_junk)} junk row(s) — click to review"
-    ):
-        if ingest_result.dropped_metadata:
-            st.markdown("**Metadata rows above the header (discarded):**")
-            st.dataframe(
-                raw_grid.loc[ingest_result.dropped_metadata], width="stretch"
-            )
-        if ingest_result.dropped_junk:
-            st.markdown("**Junk rows within the data (discarded):**")
-            junk_idx = [i for i, _ in ingest_result.dropped_junk]
-            junk_view = raw_grid.loc[junk_idx].copy()
-            junk_view.columns = [str(c) for c in junk_view.columns]
-            junk_view["reason"] = [r for _, r in ingest_result.dropped_junk]
-            st.dataframe(junk_view, width="stretch")
-
-st.subheader("1 · Data after header & junk removal")
-st.write(f"**{raw_df.shape[0]} rows × {raw_df.shape[1]} columns**")
-st.caption(
-    "Not the final cleaned file yet — date standardization and duplicate "
-    "handling happen further down, in the \"Cleaned result\" section."
-)
-st.dataframe(raw_df.head(20), width="stretch")
-
-# --- 2 · Missing values (report only) ------------------------------------- #
-st.subheader("2 · Missing values")
-missing_report = find_missing(raw_df)
-if missing_report.total_missing == 0:
-    st.success("No missing values detected.")
-else:
-    st.warning(
-        f"{missing_report.total_missing} missing value(s) across "
-        f"{len(missing_report.rows_with_missing)} row(s). "
-        "Blanks, whitespace-only cells, and placeholders like `N/A`/`none`/`-` "
-        "all count as missing."
-    )
-    summary = missing_report.column_summary
-    st.dataframe(
-        summary[summary["missing_count"] > 0], width="stretch"
-    )
-    st.caption(
-        "Percent shows how much of that column is empty — useful for "
-        "spotting columns that are mostly unusable at a glance, not just a "
-        "raw count."
-    )
-    st.caption(
-        "Reported only — this version does not fill or drop missing values "
-        "(that's a later, human-approved step)."
+    audit.record(
+        ACTION_HEADER,
+        f"Header set to raw row {ingest_result.header_row}; removed "
+        f"{len(ingest_result.dropped_metadata)} metadata row(s) and "
+        f"{len(ingest_result.dropped_junk)} junk row(s).",
+        header_row=ingest_result.header_row,
+        metadata_removed=len(ingest_result.dropped_metadata),
+        junk=[[i, r] for i, r in ingest_result.dropped_junk],
     )
 
-# --- 3 · Duplicate rows --------------------------------------------------- #
-st.subheader("3 · Duplicate rows")
-dup_scope = st.radio(
-    "Compare rows on:",
-    ["Full row (all columns)", "A subset of columns"],
-    horizontal=True,
-)
-subset = None
-if dup_scope == "A subset of columns":
-    subset = st.multiselect(
-        "Columns that define a duplicate:", list(raw_df.columns)
+    # Missing (diagnosis only) --------------------------------------------
+    missing_report = find_missing(raw_df)
+    missing_cols = [
+        {"name": c, "count": int(row["missing_count"]), "percent": row["missing_percent"]}
+        for c, row in missing_report.column_summary.iterrows()
+        if row["missing_count"] > 0
+    ]
+    audit.record(
+        ACTION_MISSING,
+        f"Diagnosed {missing_report.total_missing} missing value(s) across "
+        f"{len(missing_report.rows_with_missing)} row(s) (reported, not changed).",
+        total=missing_report.total_missing,
+        rows_with_missing=len(missing_report.rows_with_missing),
+        columns=missing_cols,
     )
-    if not subset:
-        st.info("Select at least one column, or switch back to full-row.")
 
-dup_result = find_duplicates(raw_df, subset=subset if subset else None)
-
-dup_strategy = "none"
-if dup_result.duplicate_count == 0:
-    st.success("No duplicate rows detected.")
-else:
-    st.warning(
-        f"{dup_result.duplicate_count} duplicate row(s) in "
-        f"{len(dup_result.groups)} group(s). "
-        "Whitespace and casing are ignored when comparing."
-    )
-    with st.expander("See the duplicate groups"):
-        for i, group in enumerate(dup_result.groups, start=1):
-            st.markdown(f"**Group {i}** — rows {group}")
-            st.dataframe(raw_df.loc[group], width="stretch")
-
-    strategy_label = st.radio(
-        "What should happen to duplicates?",
-        [
-            "Do not remove — report only",
-            "Keep the first row of each group",
-            "Keep the last row of each group",
-        ],
-    )
+    # Duplicates ----------------------------------------------------------
+    subset = dec["dup_subset"] if dec["dup_scope"] == "A subset of columns" and dec["dup_subset"] else None
+    dup_result = find_duplicates(raw_df, subset=subset)
+    dup_scope_label = "all columns" if not subset else ", ".join(subset)
     dup_strategy = {
         "Do not remove — report only": "none",
         "Keep the first row of each group": "first",
         "Keep the last row of each group": "last",
-    }[strategy_label]
+    }[dec["dup_strategy_label"]]
+    dup_drop_idx: list = []
+    if dup_strategy in ("first", "last"):
+        for group in dup_result.groups:
+            dup_drop_idx.extend(group[1:] if dup_strategy == "first" else group[:-1])
+    dup_removed = len(dup_drop_idx)
+    audit.record(
+        ACTION_DUPLICATES,
+        (
+            f"No duplicate rows found (comparing {dup_scope_label})."
+            if dup_result.duplicate_count == 0
+            else f"{dup_result.duplicate_count} duplicate row(s) in "
+            f"{len(dup_result.groups)} group(s); strategy '{dup_strategy}', removed {dup_removed}."
+        ),
+        count=dup_result.duplicate_count, groups=len(dup_result.groups),
+        scope=dup_scope_label, strategy=dup_strategy, removed=dup_removed,
+    )
 
-# --- 4 · Dates ------------------------------------------------------------ #
-st.subheader("4 · Date columns")
-date_cols = st.multiselect(
-    "Which columns hold dates? (pre-filled from column names — adjust freely)",
-    list(raw_df.columns),
-    default=suggest_date_columns(raw_df),
+    # Dates ---------------------------------------------------------------
+    date_results: list = []
+    for col in (dec["date_cols"] or []):
+        if col not in raw_df.columns:
+            continue
+        res = standardize_dates(raw_df[col])
+        user_resolved = res.needs_user_input
+        if user_resolved:
+            choice = dec["date_order"].get(col, _UNDECIDED)
+            if choice == _UNDECIDED:
+                audit.record(
+                    ACTION_DATE,
+                    f"`{col}`: order-ambiguous, left unchanged (no order chosen).",
+                    column=col, status="pending", order=None, ok=0, flagged=0,
+                )
+                date_results.append({"column": col, "status": "pending", "applied": None})
+                continue
+            res = standardize_dates(raw_df[col], force_order=_ORDER_LABELS[choice])
+            order_used = _ORDER_LABELS[choice]
+        else:
+            order_used = res.column_order
+        ok = int((res.row_status == "ok").sum())
+        flagged = int((res.row_status != "ok").sum())
+        applied = raw_df[col].copy()
+        applied[res.row_status == "ok"] = res.standardized[res.row_status == "ok"]
+        status = "standardized" if user_resolved else "clean"
+        audit.record(
+            ACTION_DATE,
+            f"`{col}`: standardized {ok} value(s) to YYYY-MM-DD"
+            + (f", {flagged} could not be parsed." if flagged else "."),
+            column=col, status=status, order=order_used, ok=ok, flagged=flagged,
+        )
+        date_results.append({
+            "column": col, "status": status, "order": order_used,
+            "ok": ok, "flagged": flagged, "applied": applied,
+        })
+
+    # Entity matching (one or more columns) -------------------------------
+    entity_matches_by_col: dict = {}
+    entity_columns: list = []
+    entity_mappings: dict = {}  # column -> {original spelling: canonical}
+    for col in (dec["entity_cols"] or []):
+        if col not in raw_df.columns:
+            continue
+        entity_columns.append(col)
+        matches = find_entity_matches(raw_df[col])
+        entity_matches_by_col[col] = matches
+        # Per-column decisions — default to {} for a column not yet reviewed.
+        high_merge = dec["entity_high_merge"].get(col, {})
+        high_canon = dec["entity_high_canon"].get(col, {})
+        amb_merge = dec["entity_amb_merge"].get(col, {})
+        amb_canon = dec["entity_amb_canon"].get(col, {})
+        mapping: dict = {}
+        high_merged = 0
+        ambiguous_merged = 0
+        for i, group in enumerate(matches.high_confidence_groups):
+            if high_merge.get(i):
+                canon = high_canon.get(i, group.canonical_suggestion)
+                for v in group.values:
+                    mapping[v] = canon
+                high_merged += 1
+        for j, pair in enumerate(matches.ambiguous_pairs):
+            if amb_merge.get(j):
+                canon = amb_canon.get(j, pair.value_a)
+                mapping[pair.value_a] = canon
+                mapping[pair.value_b] = canon
+                ambiguous_merged += 1
+        entity_mappings[col] = mapping
+        audit.record(
+            ACTION_ENTITY,
+            f"Entity matching on `{col}`: merged "
+            f"{high_merged} high-confidence group(s) and "
+            f"{ambiguous_merged} ambiguous pair(s).",
+            column=col, high_merged=high_merged, ambiguous_merged=ambiguous_merged,
+        )
+
+    # Build the cleaned file ----------------------------------------------
+    cleaned = raw_df.copy()
+    for r in date_results:
+        if r["applied"] is not None:
+            cleaned[r["column"]] = r["applied"]
+    for col, mapping in entity_mappings.items():
+        if mapping:
+            cleaned[col] = apply_merges(cleaned[col], mapping)
+    if dup_drop_idx:
+        cleaned = cleaned.drop(index=dup_drop_idx)
+
+    audit.record(
+        ACTION_RESULT,
+        f"Produced cleaned file ({cleaned.shape[0]} rows × {cleaned.shape[1]} columns).",
+        rows=cleaned.shape[0], cols=cleaned.shape[1],
+    )
+    report = build_report(audit)
+
+    return Pipeline(
+        missing_report=missing_report, dup_result=dup_result,
+        dup_scope_label=dup_scope_label, dup_drop_idx=dup_drop_idx,
+        dup_removed=dup_removed, dup_strategy=dup_strategy,
+        date_results=date_results, entity_matches_by_col=entity_matches_by_col,
+        entity_columns=entity_columns, cleaned=cleaned, audit=audit, report=report,
+    )
+
+
+def compute_statuses(pipe: Optional[Pipeline], dec: dict, has_file: bool,
+                     header_ready: bool, header_needs_input: bool) -> dict:
+    """Per-step status used for the sidebar icons and the main-area badges."""
+    s = {k: STATUS_LOCKED for k in STEP_ORDER}
+    s[STEP_UPLOAD] = STATUS_DONE if has_file else STATUS_ATTENTION
+    if not has_file:
+        return s
+    s[STEP_HEADER] = STATUS_DONE if header_ready else STATUS_ATTENTION
+    if not header_ready or pipe is None:
+        return s
+    s[STEP_MISSING] = STATUS_DONE
+    if pipe.dup_result.duplicate_count == 0 or pipe.dup_strategy in ("first", "last"):
+        s[STEP_DUPES] = STATUS_DONE
+    else:
+        s[STEP_DUPES] = STATUS_ATTENTION
+    pending_dates = any(r["status"] == "pending" for r in pipe.date_results)
+    s[STEP_DATES] = STATUS_ATTENTION if pending_dates else STATUS_DONE
+    s[STEP_ENTITY] = STATUS_DONE if pipe.entity_columns else STATUS_TODO
+    s[STEP_RESULT] = STATUS_DONE
+    s[STEP_LOG] = STATUS_DONE
+    return s
+
+
+# --------------------------------------------------------------------------- #
+# Page + state setup
+# --------------------------------------------------------------------------- #
+
+st.set_page_config(
+    page_title="Data Cleaner",
+    page_icon=":material/cleaning_services:",
+    layout="wide",
+    initial_sidebar_state="expanded",  # the sidebar IS the step navigation
 )
+st.session_state.setdefault("dec", default_decisions())
+st.session_state.setdefault("confirmed_header_row", None)
+st.session_state.setdefault("ingest_file_key", None)
+st.session_state.setdefault("file_bytes", None)
+st.session_state.setdefault("file_name", None)
+st.session_state.setdefault("entity_ai_cache", {})
+dec = st.session_state.dec
 
-# Collected as we render, then applied when building the cleaned file below.
-date_outcomes: dict = {}
-date_applied: dict = {}  # col -> Series of standardized values to write
 
-for col in date_cols:
-    st.markdown(f"**`{col}`**")
-    result = standardize_dates(raw_df[col])
-    counts = result.row_status.value_counts()
-    # Capture whether a human decision was required BEFORE we (possibly)
-    # re-run with a forced order, which would reset needs_user_input to False.
-    user_resolved = result.needs_user_input
+def reset_for_new_file(key: str) -> None:
+    st.session_state.ingest_file_key = key
+    st.session_state.confirmed_header_row = None
+    st.session_state.dec = default_decisions()
 
-    if result.needs_user_input:
-        if result.column_order == "conflict":
-            st.error(
-                f"`{col}` contains contradictory evidence — some values are "
-                "only valid day-first, others only month-first. This usually "
-                "means two different formats were mixed into one column. Pick "
-                "the order you want applied; values that don't fit it will be "
-                "flagged for review rather than guessed."
+
+# --------------------------------------------------------------------------- #
+# Resolve data + run the pipeline (every rerun, before rendering)
+# --------------------------------------------------------------------------- #
+
+has_file = st.session_state.file_bytes is not None
+raw_grid = None
+ingest_result = None
+header_ready = False
+header_needs_input = False
+pipe: Optional[Pipeline] = None
+
+if has_file:
+    raw_grid = read_raw_cached(st.session_state.file_bytes, st.session_state.file_name)
+    auto = ingest(raw_grid)
+    if st.session_state.confirmed_header_row is not None:
+        ingest_result = ingest(raw_grid, header_row=st.session_state.confirmed_header_row)
+        header_ready = True
+    elif not auto.needs_user_input:
+        ingest_result = auto
+        header_ready = True
+    else:
+        header_needs_input = True
+
+    if header_ready:
+        if dec["date_cols"] is None:
+            dec["date_cols"] = suggest_date_columns(ingest_result.data)
+        pipe = compute(dec, raw_grid, ingest_result, st.session_state.file_name)
+        # Persist outputs so any section (and tests) can read the current result.
+        st.session_state.cleaned = pipe.cleaned
+        st.session_state.audit_log = pipe.audit
+        st.session_state.report_md = pipe.report
+
+statuses = compute_statuses(pipe, dec, has_file, header_ready, header_needs_input)
+
+# Never leave the user parked on a step that just became locked.
+if statuses[dec["active_step"]] == STATUS_LOCKED:
+    dec["active_step"] = STEP_UPLOAD
+
+
+# --------------------------------------------------------------------------- #
+# Sidebar navigation
+# --------------------------------------------------------------------------- #
+
+with st.sidebar:
+    st.markdown("### :material/cleaning_services: Data Cleaner")
+    st.caption("Upload → diagnose → decide → download. Nothing changes without you.")
+    st.space("small")
+    for step in STEP_ORDER:
+        status = statuses[step]
+        active = dec["active_step"] == step
+        nav_col, done_col = st.columns([5, 1], vertical_alignment="center")
+        with nav_col:
+            if st.button(
+                STEP_LABELS[step],
+                icon=STATUS_ICON[status],
+                key=f"nav_{step}",
+                type="primary" if active else "secondary",
+                width="stretch",
+                disabled=status == STATUS_LOCKED,
+            ):
+                dec["active_step"] = step
+                st.rerun()
+        with done_col:
+            # A distinct green checkmark for genuinely complete steps — separate
+            # from the button's own icon, so "done" reads differently at a
+            # glance from "locked" or "needs input" rather than blending in.
+            # (No `help=` tooltip here: the legend caption below the step list
+            # already explains what each icon means, so a tooltip would just
+            # duplicate it.)
+            if status == STATUS_DONE:
+                st.markdown(":green[:material/check_circle:]")
+    st.space("medium")
+    st.caption(
+        ":material/lock: locked · :material/error: needs input · "
+        ":material/check_circle: done"
+    )
+
+
+def section_header(step: str) -> None:
+    """Render a section title with its status badge for clear hierarchy."""
+    status = statuses[step]
+    st.title(STEP_LABELS[step])
+    if status in STATUS_BADGE:
+        label, color, icon = STATUS_BADGE[status]
+        st.badge(label, color=color, icon=icon)
+    st.space("small")
+
+
+def render_step_footer(step: str) -> None:
+    """Previous/Next buttons in the main content area, mirroring sidebar nav.
+
+    Next is disabled when the NEXT step is still locked — i.e. the current
+    step hasn't been completed enough to proceed — reusing the exact same
+    `statuses` (from compute_statuses()) the sidebar already relies on, so the
+    two navigation surfaces can never disagree about what's available.
+    """
+    idx = STEP_ORDER.index(step)
+    prev_step = STEP_ORDER[idx - 1] if idx > 0 else None
+    next_step = STEP_ORDER[idx + 1] if idx < len(STEP_ORDER) - 1 else None
+
+    st.space("large")
+    footer_prev, _, footer_next = st.columns([1, 2, 1])
+    with footer_prev:
+        if prev_step is not None:
+            if st.button(
+                STEP_LABELS[prev_step], icon=":material/arrow_back:",
+                key="footer_prev", width="stretch",
+            ):
+                dec["active_step"] = prev_step
+                st.rerun()
+    with footer_next:
+        if next_step is not None:
+            next_locked = statuses[next_step] == STATUS_LOCKED
+            if st.button(
+                STEP_LABELS[next_step], icon=":material/arrow_forward:",
+                key="footer_next", type="primary", width="stretch",
+                disabled=next_locked,
+            ):
+                dec["active_step"] = next_step
+                st.rerun()
+            if next_locked:
+                st.caption(
+                    f"Complete this step to unlock **{STEP_LABELS[next_step]}**.",
+                    text_alignment="right",
+                )
+
+
+active = dec["active_step"]
+
+
+# --------------------------------------------------------------------------- #
+# Sections (only the active one renders)
+# --------------------------------------------------------------------------- #
+
+if active == STEP_UPLOAD:
+    with st.container(border=True):
+        section_header(STEP_UPLOAD)
+        uploaded = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx"])
+        if uploaded is not None:
+            data = uploaded.getvalue()
+            key = file_identity(data, uploaded.name)
+            if st.session_state.ingest_file_key != key:
+                reset_for_new_file(key)
+                st.session_state.file_bytes = data
+                st.session_state.file_name = uploaded.name
+                st.rerun()
+
+        if has_file:
+            st.success(f"Loaded **{st.session_state.file_name}**.", icon=":material/check_circle:")
+            st.caption(f"{raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns (raw, before header detection).")
+            st.dataframe(raw_grid.head(15), width="stretch")
+            st.caption("Next: confirm the header row in **Header & junk removal**.")
+        else:
+            st.info("Choose a file to begin. Try `data/samples/complicated_test_data.csv`.",
+                    icon=":material/upload_file:")
+
+
+elif active == STEP_HEADER:
+    with st.container(border=True):
+        section_header(STEP_HEADER)
+        auto = ingest(raw_grid)
+
+        if st.session_state.confirmed_header_row is not None:
+            st.success(
+                f"Header confirmed on row {ingest_result.header_row}. "
+                f"Kept {len(ingest_result.data)} data row(s).",
+                icon=":material/check_circle:",
             )
+            if st.button("Change header row", icon=":material/edit:"):
+                st.session_state.confirmed_header_row = None
+                st.rerun()
+        elif auto.needs_user_input:
+            st.warning(auto.message, icon=":material/error:")
+            st.caption("First rows exactly as uploaded (row numbers on the left):")
+            st.dataframe(raw_grid.head(15), width="stretch")
+            choice = st.number_input(
+                "Which row is the header? (0-based)", min_value=0,
+                max_value=len(raw_grid) - 1, value=0, step=1, key="header_choice_ambiguous",
+            )
+            if st.button("Use this row as the header", type="primary", icon=":material/check:"):
+                st.session_state.confirmed_header_row = int(choice)
+                st.rerun()
+        else:
+            st.success(auto.message, icon=":material/check_circle:")
+            if st.checkbox("The header looks wrong — let me pick it myself",
+                           key="header_override_checkbox"):
+                st.dataframe(raw_grid.head(15), width="stretch")
+                choice = st.number_input(
+                    "Which row is the header? (0-based)", min_value=0,
+                    max_value=len(raw_grid) - 1, value=int(auto.header_row), step=1,
+                    key="header_override_input",
+                )
+                if st.button("Confirm this header row", type="primary", icon=":material/check:"):
+                    st.session_state.confirmed_header_row = int(choice)
+                    st.rerun()
+
+        if header_ready and (ingest_result.dropped_metadata or ingest_result.dropped_junk):
+            with st.expander(
+                f"Removed {len(ingest_result.dropped_metadata)} metadata row(s) and "
+                f"{len(ingest_result.dropped_junk)} junk row(s)",
+                icon=":material/delete_sweep:",
+            ):
+                if ingest_result.dropped_metadata:
+                    st.caption("Metadata rows above the header:")
+                    st.dataframe(raw_grid.loc[ingest_result.dropped_metadata], width="stretch")
+                if ingest_result.dropped_junk:
+                    st.caption("Junk rows within the data:")
+                    idx = [i for i, _ in ingest_result.dropped_junk]
+                    view = raw_grid.loc[idx].copy()
+                    view.columns = [str(c) for c in view.columns]
+                    view["reason"] = [r for _, r in ingest_result.dropped_junk]
+                    st.dataframe(view, width="stretch")
+
+        if header_ready:
+            st.space("small")
+            st.caption("Data after header & junk removal (not the final file yet):")
+            st.dataframe(ingest_result.data.head(15), width="stretch")
+
+
+elif active == STEP_MISSING:
+    with st.container(border=True):
+        section_header(STEP_MISSING)
+        mr = pipe.missing_report
+        if mr.total_missing == 0:
+            st.success("No missing values detected.", icon=":material/check_circle:")
         else:
             st.warning(
-                f"`{col}` is order-ambiguous — e.g. `03/04/2026` could be "
-                "3 April or March 4. Only you know which. Choose below; until "
-                "you do, this column is left untouched."
+                f"{mr.total_missing} missing value(s) across {len(mr.rows_with_missing)} row(s). "
+                "Blanks, whitespace-only cells, and placeholders like `N/A` / `none` / `-` all count.",
+                icon=":material/error:",
             )
-        choice = st.radio(
-            f"Day/month order for `{col}`:",
-            [_UNDECIDED, *_ORDER_LABELS.keys()],
-            key=f"order_{col}",
+            summary = mr.column_summary
+            st.dataframe(summary[summary["missing_count"] > 0], width="stretch")
+            st.caption("Percent shows how much of each column is empty — a quick read on which "
+                       "columns are mostly unusable.")
+            st.caption("Reported only — this version does not fill or drop missing values.")
+
+
+elif active == STEP_DUPES:
+    with st.container(border=True):
+        section_header(STEP_DUPES)
+        st.session_state.setdefault("w_dup_scope", dec["dup_scope"])
+        st.segmented_control(
+            "Compare rows on", ["Full row (all columns)", "A subset of columns"],
+            key="w_dup_scope", on_change=sync, args=("dup_scope",),
+            selection_mode="single",
         )
-        if choice == _UNDECIDED:
-            date_outcomes[col] = {"status": "pending"}
-            st.caption("No order chosen yet — column left unchanged.")
-            continue
-        result = standardize_dates(raw_df[col], force_order=_ORDER_LABELS[choice])
-        counts = result.row_status.value_counts()
-        order_used = _ORDER_LABELS[choice]
-    else:
-        order_used = result.column_order
-
-    ok = int(counts.get("ok", 0))
-    flagged = int((result.row_status != "ok").sum())
-    st.write(
-        f"Standardized **{ok}** value(s) to `YYYY-MM-DD`"
-        + (f"; **{flagged}** could not be parsed and are left as-is." if flagged else ".")
-    )
-
-    # Write standardized values only where parsing succeeded; leave every
-    # other cell exactly as the user typed it (never destroy data).
-    new_col = raw_df[col].copy()
-    ok_mask = result.row_status == "ok"
-    new_col[ok_mask] = result.standardized[ok_mask]
-    date_applied[col] = new_col
-    date_outcomes[col] = {
-        "status": "standardized" if user_resolved else "clean",
-        "order": order_used,
-        "ok": ok,
-        "flagged": flagged,
-    }
-
-# --- 5 · Fuzzy entity matching -------------------------------------------- #
-st.subheader("5 · Fuzzy entity matching")
-st.caption(
-    "Optional. Pick a name/label column to find values that are probably the "
-    "same real-world entity written differently (e.g. `Acme Inc` / `ACME` / "
-    "`Acme, Inc.`). Grouping is deterministic; AI is used only to help judge "
-    "the uncertain middle tier, and only if you turn it on."
-)
-
-_ENTITY_NONE = "— none (skip this step) —"
-entity_col = st.selectbox(
-    "Column to scan for duplicate entities:",
-    [_ENTITY_NONE, *list(raw_df.columns)],
-)
-
-# {original_spelling -> chosen_canonical} for merges the user confirms below.
-entity_mapping: dict = {}
-entity_summary = {"column": None, "high_merged": 0, "ambiguous_merged": 0}
-
-if entity_col != _ENTITY_NONE:
-    entity_summary["column"] = entity_col
-    matches = find_entity_matches(raw_df[entity_col])
-
-    st.markdown("#### High-confidence groups")
-    if not matches.high_confidence_groups:
-        st.info("No high-confidence groups found.")
-    for i, group in enumerate(matches.high_confidence_groups):
-        st.markdown(
-            f"**Group {i + 1}:** " + " · ".join(f"`{v}`" for v in group.values)
-        )
-        canonical = st.selectbox(
-            "Merge all of these into:",
-            group.values,
-            index=group.values.index(group.canonical_suggestion),
-            key=f"entity_canon_{entity_col}_{i}",
-        )
-        if st.checkbox(
-            "✅ Merge this group", key=f"entity_merge_high_{entity_col}_{i}"
-        ):
-            for value in group.values:
-                entity_mapping[value] = canonical
-            entity_summary["high_merged"] += 1
-
-    st.markdown("#### Ambiguous pairs — need judgment")
-    st.caption(
-        "These are similar but not confident. String similarity alone can't "
-        "tell if they're the same entity — this is exactly where AI or your "
-        "own judgment comes in."
-    )
-
-    use_ai = st.checkbox(
-        "🤖 Use AI to assess these ambiguous pairs (optional)",
-        key="entity_use_ai",
-    )
-    assessor = None
-    if use_ai:
-        try:
-            api_key = resolve_anthropic_api_key()
-            if api_key is None:
-                raise RuntimeError("ANTHROPIC_API_KEY not found")
-            assessor = make_anthropic_assessor(api_key=api_key)
-        except Exception as exc:  # anthropic not installed / no API key
-            st.info(
-                "AI assist isn't configured "
-                f"({type(exc).__name__}) — add ANTHROPIC_API_KEY to "
-                "`.streamlit/secrets.toml` or set it as an environment "
-                "variable, and install `anthropic`. Showing the pairs for "
-                "your own review instead."
+        if dec["dup_scope"] == "A subset of columns":
+            st.session_state.setdefault("w_dup_subset", dec["dup_subset"])
+            st.multiselect(
+                "Columns that define a duplicate", list(ingest_result.data.columns),
+                key="w_dup_subset", on_change=sync, args=("dup_subset",),
             )
 
-    st.session_state.setdefault("entity_ai_cache", {})
+        dup = pipe.dup_result
+        if dup.duplicate_count == 0:
+            st.success(f"No duplicate rows detected (comparing {pipe.dup_scope_label}).",
+                       icon=":material/check_circle:")
+        else:
+            st.warning(
+                f"{dup.duplicate_count} duplicate row(s) in {len(dup.groups)} group(s), "
+                f"comparing {pipe.dup_scope_label}. Whitespace and casing are ignored.",
+                icon=":material/error:",
+            )
+            with st.expander("See the duplicate groups", icon=":material/content_copy:"):
+                for i, group in enumerate(dup.groups, start=1):
+                    st.caption(f"Group {i} — rows {group}")
+                    st.dataframe(ingest_result.data.loc[group], width="stretch")
+            st.session_state.setdefault("w_dup_strategy_label", dec["dup_strategy_label"])
+            st.radio(
+                "What should happen to duplicates?",
+                ["Do not remove — report only",
+                 "Keep the first row of each group",
+                 "Keep the last row of each group"],
+                key="w_dup_strategy_label", on_change=sync, args=("dup_strategy_label",),
+            )
+            if pipe.dup_removed:
+                st.caption(f"Will remove {pipe.dup_removed} row(s) from the cleaned file.")
 
-    if not matches.ambiguous_pairs:
-        st.info("No ambiguous pairs found.")
-    for j, pair in enumerate(matches.ambiguous_pairs):
-        if assessor is not None:
-            cache_key = (entity_col, pair.value_a, pair.value_b)
-            if cache_key not in st.session_state["entity_ai_cache"]:
-                st.session_state["entity_ai_cache"][cache_key] = assessor(
-                    pair.value_a, pair.value_b
+
+elif active == STEP_DATES:
+    with st.container(border=True):
+        section_header(STEP_DATES)
+        st.session_state.setdefault("w_date_cols", dec["date_cols"] or [])
+        st.multiselect(
+            "Which columns hold dates? (pre-filled from column names — adjust freely)",
+            list(ingest_result.data.columns), key="w_date_cols",
+            on_change=sync_date_cols,
+        )
+        if not dec["date_cols"]:
+            st.caption("No date columns selected.")
+        for r in pipe.date_results:
+            col = r["column"]
+            with st.container(border=True):
+                st.markdown(f"**`{col}`**")
+                if r["status"] == "pending":
+                    res = standardize_dates(ingest_result.data[col])
+                    if res.column_order == "conflict":
+                        st.error(
+                            f"`{col}` mixes day-first and month-first values. Pick the order to "
+                            "apply; values that don't fit are flagged, not guessed.",
+                            icon=":material/error:",
+                        )
+                    else:
+                        st.warning(
+                            f"`{col}` is order-ambiguous — `03/04/2026` could be 3 April or "
+                            "March 4. Only you know which.",
+                            icon=":material/error:",
+                        )
+                    st.session_state.setdefault(
+                        f"w_date_order_{col}", dec["date_order"].get(col, _UNDECIDED))
+                    st.radio(
+                        f"Day/month order for `{col}`", [_UNDECIDED, *_ORDER_LABELS.keys()],
+                        key=f"w_date_order_{col}", on_change=sync_map,
+                        args=("date_order", col),
+                    )
+                    st.caption("Left unchanged until you choose.")
+                else:
+                    msg = f"Standardized **{r['ok']}** value(s) to `YYYY-MM-DD`"
+                    msg += f"; **{r['flagged']}** could not be parsed and are left as-is." if r["flagged"] else "."
+                    st.success(msg, icon=":material/check_circle:")
+                    if r["status"] == "standardized":
+                        # This column WAS ambiguous and the user picked an order —
+                        # give them a way back to that choice, since there was
+                        # previously no way to undo it once made.
+                        st.caption(f"Order applied: **{r['order']}**.")
+                        if st.button(
+                            "Change this column's date order",
+                            key=f"reset_date_order_{col}", icon=":material/undo:",
+                        ):
+                            reset_date_order(col)
+                            st.rerun()
+
+
+elif active == STEP_ENTITY:
+    with st.container(border=True):
+        section_header(STEP_ENTITY)
+        st.caption(
+            "Optional. Find values that are probably the same entity written differently "
+            "(e.g. `Acme Inc` / `ACME` / `Acme, Inc.`). Grouping is deterministic; AI only "
+            "assists the uncertain middle tier, and only if you turn it on."
+        )
+        st.session_state.setdefault("w_entity_cols", dec["entity_cols"])
+        st.multiselect(
+            "Which columns hold entity names to match? (add as many as you like)",
+            list(ingest_result.data.columns), key="w_entity_cols",
+            on_change=sync, args=("entity_cols",),
+        )
+
+        # One AI toggle, shared across all reviewed columns.
+        st.session_state.setdefault("w_use_ai", dec["use_ai"])
+        st.checkbox("Use AI to assess ambiguous pairs (optional)",
+                    key="w_use_ai", on_change=sync, args=("use_ai",))
+        assessor = None
+        if dec["use_ai"]:
+            try:
+                api_key = resolve_anthropic_api_key()
+                if api_key is None:
+                    raise RuntimeError("ANTHROPIC_API_KEY not found")
+                assessor = make_anthropic_assessor(api_key=api_key)
+            except Exception as exc:
+                st.info(
+                    f"AI assist isn't configured ({type(exc).__name__}) — add "
+                    "ANTHROPIC_API_KEY to `.streamlit/secrets.toml` or the environment "
+                    "and install `anthropic`. Showing the pairs for manual review.",
+                    icon=":material/info:",
                 )
-            pair.ai_assessment = st.session_state["entity_ai_cache"][cache_key]
 
-        st.markdown(
-            f"`{pair.value_a}`  vs  `{pair.value_b}`  "
-            f"— similarity **{pair.score:.0f}**"
-        )
-        if pair.ai_assessment is not None:
-            verdict_label = {
-                AI_LIKELY_SAME: "🟢 likely the same",
-                AI_LIKELY_DIFFERENT: "🔴 likely different",
-            }.get(pair.ai_assessment.verdict, "🟡 unsure")
-            st.caption(
-                f"🤖 **AI-assisted suggestion (not a fact):** {verdict_label} — "
-                f"{pair.ai_assessment.rationale}"
-            )
+        if not pipe.entity_columns:
+            st.caption("No columns selected.")
+        # Each selected column is reviewed in its own expander. Decisions are keyed
+        # per column, so working one column never touches another's decisions.
+        for col in pipe.entity_columns:
+            matches = pipe.entity_matches_by_col[col]
+            n_high = len(matches.high_confidence_groups)
+            n_amb = len(matches.ambiguous_pairs)
+            with st.expander(f"`{col}` — {n_high} group(s), {n_amb} ambiguous pair(s)",
+                             icon=":material/merge:", expanded=len(pipe.entity_columns) == 1):
+                if not matches.high_confidence_groups:
+                    st.caption("No high-confidence groups found.")
+                for i, group in enumerate(matches.high_confidence_groups):
+                    with st.container(border=True):
+                        st.markdown("**Group:** " + " · ".join(f"`{v}`" for v in group.values))
+                        ck = f"w_entity_high_canon_{col}_{i}"
+                        st.session_state.setdefault(
+                            ck, dec["entity_high_canon"].get(col, {}).get(i, group.canonical_suggestion))
+                        st.selectbox("Merge all of these into", group.values, key=ck,
+                                     on_change=sync_entity_item, args=("entity_high_canon", col, i))
+                        mk = f"w_entity_high_merge_{col}_{i}"
+                        st.session_state.setdefault(
+                            mk, dec["entity_high_merge"].get(col, {}).get(i, False))
+                        st.checkbox("Merge this group", key=mk,
+                                    on_change=sync_entity_item, args=("entity_high_merge", col, i))
 
-        decision = st.radio(
-            "Your decision:",
-            ["Keep separate", "Merge them"],
-            key=f"entity_amb_decision_{entity_col}_{j}",
-            horizontal=True,
-        )
-        if decision == "Merge them":
-            canonical = st.selectbox(
-                "Merge into:",
-                [pair.value_a, pair.value_b],
-                key=f"entity_amb_canon_{entity_col}_{j}",
-            )
-            entity_mapping[pair.value_a] = canonical
-            entity_mapping[pair.value_b] = canonical
-            entity_summary["ambiguous_merged"] += 1
+                if matches.ambiguous_pairs:
+                    st.markdown("**Ambiguous pairs — need judgment**")
+                for j, pair in enumerate(matches.ambiguous_pairs):
+                    with st.container(border=True):
+                        if assessor is not None:
+                            cache_key = (col, pair.value_a, pair.value_b)
+                            if cache_key not in st.session_state.entity_ai_cache:
+                                st.session_state.entity_ai_cache[cache_key] = assessor(
+                                    pair.value_a, pair.value_b)
+                            pair.ai_assessment = st.session_state.entity_ai_cache[cache_key]
+                        st.markdown(f"`{pair.value_a}`  vs  `{pair.value_b}` — "
+                                    f"similarity **{pair.score:.0f}**")
+                        if pair.ai_assessment is not None:
+                            verdict = {
+                                AI_LIKELY_SAME: (":material/link: likely the same", "green"),
+                                AI_LIKELY_DIFFERENT: (":material/link_off: likely different", "red"),
+                            }.get(pair.ai_assessment.verdict, (":material/help: unsure", "orange"))
+                            st.caption(f":{verdict[1]}[**AI suggestion (not a fact):** {verdict[0]}] — "
+                                       f"{pair.ai_assessment.rationale}")
+                        rk = f"w_entity_amb_merge_ui_{col}_{j}"
+                        st.session_state.setdefault(
+                            rk, "Merge them"
+                            if dec["entity_amb_merge"].get(col, {}).get(j) else "Keep separate")
+                        st.radio("Your decision", ["Keep separate", "Merge them"], key=rk,
+                                 horizontal=True, on_change=sync_amb_merge, args=(col, j))
+                        if st.session_state.get(rk) == "Merge them":
+                            ak = f"w_entity_amb_canon_{col}_{j}"
+                            st.session_state.setdefault(
+                                ak, dec["entity_amb_canon"].get(col, {}).get(j, pair.value_a))
+                            st.selectbox("Merge into", [pair.value_a, pair.value_b], key=ak,
+                                         on_change=sync_entity_item, args=("entity_amb_canon", col, j))
 
-# --- 6 · Build the cleaned file ------------------------------------------- #
-st.subheader("6 · Cleaned result")
 
-cleaned = raw_df.copy()
-for col, series in date_applied.items():
-    cleaned[col] = series
+elif active == STEP_RESULT:
+    with st.container(border=True):
+        section_header(STEP_RESULT)
+        a, b = st.columns(2)
+        a.metric("Rows", pipe.cleaned.shape[0],
+                 delta=pipe.cleaned.shape[0] - ingest_result.data.shape[0])
+        b.metric("Duplicates removed", pipe.dup_removed)
+        st.dataframe(pipe.cleaned.head(20), width="stretch")
+        st.caption("This reflects every decision currently in effect. Download it in "
+                   "**Activity log & download**.")
 
-# Apply the confirmed entity merges (nothing here happened without a click).
-if entity_col != _ENTITY_NONE and entity_mapping:
-    cleaned[entity_col] = apply_merges(cleaned[entity_col], entity_mapping)
 
-dup_removed = 0
-if dup_strategy in ("first", "last"):
-    keep = "first" if dup_strategy == "first" else "last"
-    drop_idx = []
-    for group in dup_result.groups:
-        # group is in the original row order; keep one end, drop the rest.
-        to_drop = group[1:] if keep == "first" else group[:-1]
-        drop_idx.extend(to_drop)
-    dup_removed = len(drop_idx)
-    cleaned = cleaned.drop(index=drop_idx)
+elif active == STEP_LOG:
+    with st.container(border=True):
+        section_header(STEP_LOG)
+        st.caption("Every meaningful decision this session, in order. This same log generates "
+                   "the report — the report is just a rendered view of it.")
+        with st.container(border=True):
+            for entry in pipe.audit:
+                st.markdown(f"`{entry.timestamp:%H:%M:%S}` · **{entry.action}** — {entry.summary}")
 
-col_a, col_b = st.columns(2)
-col_a.metric("Rows", f"{cleaned.shape[0]}", delta=f"{cleaned.shape[0] - raw_df.shape[0]}")
-col_b.metric("Duplicates removed", dup_removed)
-st.dataframe(cleaned.head(20), width="stretch")
+        st.space("medium")
+        st.subheader("Download")
+        stem = st.session_state.file_name.rsplit(".", 1)[0]
+        with st.container(horizontal=True):
+            st.download_button("Cleaned CSV", data=to_csv_bytes(pipe.cleaned),
+                               file_name=f"{stem}_cleaned.csv", mime="text/csv",
+                               icon=":material/download:")
+            st.download_button("Cleaned Excel", data=to_excel_bytes(pipe.cleaned),
+                               file_name=f"{stem}_cleaned.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               icon=":material/download:")
+            st.download_button("Report (Markdown)", data=pipe.report.encode("utf-8"),
+                               file_name=f"{stem}_report.md", mime="text/markdown",
+                               icon=":material/description:")
 
-report_md = build_report(
-    filename=uploaded.name,
-    original_shape=raw_grid.shape,
-    ingest_result=ingest_result,
-    missing_report=missing_report,
-    dup_result=dup_result,
-    dup_strategy=dup_strategy,
-    dup_removed=dup_removed,
-    date_outcomes=date_outcomes,
-    entity_summary=entity_summary,
-    final_shape=cleaned.shape,
-)
+        with st.expander("Preview the report", icon=":material/description:"):
+            st.markdown(pipe.report)
 
-# --- 7 · Downloads -------------------------------------------------------- #
-st.subheader("7 · Download")
-stem = uploaded.name.rsplit(".", 1)[0]
-d1, d2, d3 = st.columns(3)
-d1.download_button(
-    "⬇️ Cleaned CSV",
-    data=to_csv_bytes(cleaned),
-    file_name=f"{stem}_cleaned.csv",
-    mime="text/csv",
-)
-d2.download_button(
-    "⬇️ Cleaned Excel",
-    data=to_excel_bytes(cleaned),
-    file_name=f"{stem}_cleaned.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-)
-d3.download_button(
-    "⬇️ Report (Markdown)",
-    data=report_md.encode("utf-8"),
-    file_name=f"{stem}_report.md",
-    mime="text/markdown",
-)
 
-with st.expander("Preview the report"):
-    st.markdown(report_md)
+# All branches above converge here regardless of which section rendered, so
+# Previous/Next are available on every step without repeating the call.
+render_step_footer(active)
