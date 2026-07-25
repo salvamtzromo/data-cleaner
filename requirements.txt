@@ -1,5 +1,15 @@
+# NOTE: this file is the ONLY thing Streamlit Community Cloud installs. It does
+# not run `pip install -e .`, so every third-party module imported by app.py or
+# data_cleaner/ must be listed here explicitly. Do NOT add a `-e .` line:
+# pyproject.toml reads this file for its own dependencies, so that is circular
+# and breaks the build. (The data_cleaner package needs no install — it sits
+# next to app.py, which Streamlit puts on sys.path automatically.)
+
 # Core data handling
 pandas>=2.0          # the DataFrame is our central data structure
+numpy>=1.24          # imported directly by dates.py (np.datetime64 handling).
+                     # pandas pulls numpy in anyway, but we import it
+                     # ourselves, so we declare it rather than rely on that.
 openpyxl>=3.1        # lets pandas read/write .xlsx (Excel) files
 
 # UI

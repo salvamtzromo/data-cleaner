@@ -1,14 +1,20 @@
-# Makes `src/data_cleaner` importable as `data_cleaner` from tests, the
-# notebook, and app.py — without messing with sys.path.
+# The `data_cleaner` package lives at the REPO ROOT (flat layout), not under
+# src/. That is a deployment requirement, not a style preference:
 #
-# One-time setup after creating your virtualenv:
+#   Streamlit Community Cloud installs ONLY `requirements.txt`. It never runs
+#   `pip install -e .`, so nothing puts a src/ directory on sys.path there.
+#   What DOES happen is that `streamlit run app.py` puts app.py's own
+#   directory (the repo root) on sys.path. So a package sitting next to app.py
+#   is importable with zero install machinery, on every environment.
+#
+# Keep it that way: if you move `data_cleaner/` back under src/ (or into any
+# subdirectory), the app will import fine locally — because of the editable
+# install below — and then fail on deploy with ModuleNotFoundError.
+#
+# Local dev setup (optional; only needed so `pytest` and the notebook resolve
+# imports the same way from any working directory):
 #     pip install -r requirements.txt
-#     pip install -e .        # installs this package in "editable" mode
-#
-# "Editable" means edits to the source files take effect immediately, no
-# reinstall needed. The src/ layout (package under src/, not at the root) is a
-# deliberate convention: it forces you to import the *installed* package, so
-# your tests exercise what users actually get.
+#     pip install -e .
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -25,4 +31,7 @@ dynamic = ["dependencies"]
 dependencies = { file = ["requirements.txt"] }
 
 [tool.setuptools.packages.find]
-where = ["src"]
+# Flat layout: search the repo root. `include` scopes discovery to the package
+# itself so sibling dirs (tests/, data/) are never packaged.
+where = ["."]
+include = ["data_cleaner*"]

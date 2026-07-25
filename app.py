@@ -1,6 +1,6 @@
 """app.py — Streamlit UI for the data-cleaning pipeline.
 
-STRUCTURE (visual/organizational — the cleaning logic lives in src/data_cleaner):
+STRUCTURE (visual/organizational — the cleaning logic lives in data_cleaner/):
 - A sidebar lists the steps (Upload → Header → Missing → Duplicates → Dates →
   Entity matching → Cleaned result → Activity log & download) as buttons with a
   status icon each, so you can see at a glance what still needs attention and
