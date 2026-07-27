@@ -17,15 +17,15 @@ ChatGPT" because it is:
 - **Scalable** — Pandas handles huge files.
 - **Human-approved** — nothing changes without confirmation.
 
-## Core architectural principle — follow this always
+## Core architectural principle 
 
 **Deterministic code does all exact, rule-based work** (date standardization,
 exact duplicate detection, missing-value counts, statistics). **AI is reserved
 ONLY for genuine judgment calls** (ambiguous entity matches, "is this an error
-or a real outlier"). Never use AI where code can do the job exactly and
+or a real outlier"). It never uses AI where code can do the job exactly and
 reproducibly.
 
-## Roadmap — build one layer at a time; verify each before moving on
+## Roadmap — build one layer at a time
 
 1. **Cleaning engine in Pandas** — date standardization, exact duplicates,
    missing values, inconsistent text.
@@ -34,14 +34,6 @@ reproducibly.
 3. **Fuzzy entity matching** — "Acme Inc" = "ACME" = "Acme, Inc." using
    rapidfuzz, with AI only for ambiguous cases.
 4. **Audit trail + polish + deploy** on Streamlit Community Cloud.
-
-## How I (the user) work
-
-- I'm **learning as I build**. Explain your reasoning; don't just produce code.
-- Build and verify **ONE layer at a time**. Don't jump ahead or add
-  unrequested features.
-- I'm a **data analytics & AI master's student** — comfortable with SQL and
-  Python, still growing. Use plain-English explanations with concrete examples.
 
 ## Project layout — IMPORTANT constraint
 
@@ -54,14 +46,6 @@ The `data_cleaner/` package lives at the **repo root**, directly next to
 - **Streamlit Community Cloud installs only `requirements.txt`** — it never
   runs `pip install -e .`.
 
-So: do **not** move `data_cleaner/` under `src/` or any subdirectory. It would
-still work locally (editable install) and then fail on deploy with
-`ModuleNotFoundError: No module named 'data_cleaner'`. Anything `app.py`
-imports must be reachable from the repo root or listed in `requirements.txt`.
-
-Also note `pyproject.toml` sets `dynamic = ["dependencies"]` reading from
-`requirements.txt` — so a `-e .` line in `requirements.txt` is circular and
-breaks the build. Don't add one.
 
 ## Current status
 
