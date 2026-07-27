@@ -35,6 +35,14 @@ reproducibly.
    rapidfuzz, with AI only for ambiguous cases.
 4. **Audit trail + polish + deploy** on Streamlit Community Cloud.
 
+## How I (the user) work
+
+- I'm **learning as I build**. Explain your reasoning; don't just produce code.
+- Build and verify **ONE layer at a time**. Don't jump ahead or add
+  unrequested features.
+- I'm a **data analytics & AI master's student** — comfortable with SQL and
+  Python, still growing. Use plain-English explanations with concrete examples.
+
 ## Project layout — IMPORTANT constraint
 
 The `data_cleaner/` package lives at the **repo root**, directly next to
