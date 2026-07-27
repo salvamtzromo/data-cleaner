@@ -1,7 +1,5 @@
 # CLAUDE.md — persistent project context
 
-_Read this at the start of every session before doing anything else._
-
 ## Project
 
 An AI-assisted data-cleaning tool in Python. A user uploads a messy CSV/Excel
