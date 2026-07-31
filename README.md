@@ -1,71 +1,32 @@
-# data-cleaner
+# 🧹 Data Cleaner
 
-A tool for cleaning messy CSV/Excel files. Upload a file, the tool diagnoses
-problems, proposes fixes, you approve them, and it outputs a clean file plus a
-plain-English report of every change.
+**An AI-assisted web app that automatically diagnoses and cleans messy CSV/Excel files** — inconsistent dates, duplicate rows, missing values, and inconsistent entity names (e.g. "Acme Inc" vs "ACME") — with a human confirming every real decision.
+
+🔗 **[Try it live →](https://salvador-data-cleaner.streamlit.app)**  ·  🧪 64 passing tests  ·  🐍 Python · Pandas · Streamlit
+
+![Data Cleaner demo](docs/demo.gif)
+
+## Why this exists
+
+Data analysts spend an estimated 80% of their time cleaning data before they can analyze it. This tool automates that: upload a file, it diagnoses every problem, proposes fixes, you approve them, and it outputs a clean file plus a plain-English report of every change.
+
+**Why not just paste a file into ChatGPT?** A chatbot cleaning a file is a one-off — ask it twice, you may get two different answers, and it can't handle a large file or prove what it changed. This tool is **reproducible** (same rules every run), **auditable** (a log proving every decision), and **scalable** — the structural difference that makes it trustworthy for real use, not a demo trick.
+
+## Key features
+
+- 📋 **Smart header detection** — finds the real data even under junk title rows and stray totals
+- 📅 **Date standardization** — resolves day-first/month-first ambiguity by inferring order from the whole column; never silently guesses
+- 🔁 **Duplicate detection** — flags exact and near-duplicate rows (ignoring casing/whitespace) without ever auto-deleting
+- ❓ **Missing-value detection** — reports blanks, whitespace, and placeholder text like "N/A"
+- 🔗 **Fuzzy entity matching** — recognizes "Acme Inc" / "ACME" / "Acme, Inc." as the same entity using a 3-tier confidence system, reserving AI judgment only for genuinely ambiguous matches
+- 🧾 **Full audit trail** — every decision is logged; the exported report is generated directly from that log
 
 ## Core principle
 
-**Deterministic code does all exact, rule-based work** (format standardization,
-exact duplicate detection, missing-value counts, statistics). **AI is reserved
-only for genuine judgment calls** (ambiguous entity matches, error-vs-outlier).
-The value of the tool is that it is reproducible, auditable, and scalable —
-unlike pasting a file into a chatbot.
+Deterministic code does all exact, rule-based work (format standardization, exact duplicate detection, missing-value counts). **AI is reserved only for genuine judgment calls** (ambiguous entity matches). This is what makes the tool reproducible and auditable instead of a black box.
 
-## Layout
+## Tech stack
 
-```
-data-cleaner/
-├── app.py                    # Streamlit UI (thin) — entry point for deploy
-├── explore.ipynb             # prototyping scratchpad for messy data
-├── requirements.txt          # dependencies
-├── pyproject.toml            # packaging + local editable install (optional)
-├── data/
-│   └── samples/              # sample messy files (real user data is gitignored)
-├── data_cleaner/             # all reusable logic, one module per concern.
-│   │                         #   Lives NEXT TO app.py on purpose — see below.
-│   ├── loader.py             # read CSV/Excel -> DataFrame
-│   ├── profiler.py           # deterministic diagnosis of a DataFrame
-│   ├── dates.py              # standardize inconsistent date formats
-│   ├── duplicates.py         # exact duplicate rows
-│   ├── missing.py            # detect/report missing values
-│   ├── ingest.py             # header detection + junk-row removal
-│   ├── text.py               # casing & whitespace normalization
-│   ├── entity_matching.py    # fuzzy match (rapidfuzz) + AI for ambiguous only
-│   ├── audit.py              # log every change (the audit trail)
-│   ├── report.py             # audit trail -> plain-English report
-│   └── pipeline.py           # orchestrates the whole flow
-└── tests/                    # one test file per concern (deterministic = testable)
-```
+`Python` `Pandas` `Streamlit` `rapidfuzz` `pytest` `Anthropic API (optional, off by default)`
 
-### Why `data_cleaner/` sits at the repo root
-
-`streamlit run app.py` inserts **app.py's own directory** at the front of
-`sys.path` (see `streamlit/web/bootstrap.py`). So any package sitting next to
-`app.py` is importable with **no install step at all**, in every environment.
-
-That matters because **Streamlit Community Cloud installs only
-`requirements.txt`** — it never runs `pip install -e .`. If this package were
-moved under `src/` (or any subdirectory), it would still import fine locally
-thanks to the editable install, then fail on deploy with
-`ModuleNotFoundError: No module named 'data_cleaner'`.
-
-**Rule of thumb:** anything `app.py` imports must be reachable from the repo
-root, or be a real dependency listed in `requirements.txt`.
-
-## Setup
-
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .          # OPTIONAL: only so pytest/notebooks resolve imports
-                          # from any cwd. The app itself does not need it.
-```
-
-## Run
-
-```bash
-streamlit run app.py      # the app
-jupyter lab               # exploration
-pytest                    # tests
-```
+## Architecture
