@@ -1008,18 +1008,21 @@ elif active == STEP_RESULT:
         names_fixed = int(changes["column"].isin(pipe.entity_columns).sum())
         junk_removed = len(ingest_result.dropped_metadata) + len(ingest_result.dropped_junk)
 
-        # The whole cleaning at a glance, before any table.
+        # The whole cleaning at a glance, before any table. Labels are kept
+        # short so the five cards still fit on a laptop screen with the
+        # sidebar open; the (?) tooltips carry the details.
         cards = st.columns(5)
-        cards[0].metric("Rows", f"{raw_grid.shape[0]} → {pipe.cleaned.shape[0]}", border=True,
-                        help="Rows in your file → rows in the cleaned file.")
-        cards[1].metric("Junk rows removed", junk_removed, border=True,
-                        help="Title rows above the header, plus blank, subtotal and total rows.")
-        cards[2].metric("Duplicates removed", pipe.dup_removed, border=True,
-                        help="Only if you chose to remove them in the Duplicates step.")
+        cards[0].metric("Rows kept", pipe.cleaned.shape[0], border=True,
+                        delta=f"of {raw_grid.shape[0]} in your file", delta_color="off", delta_arrow="off",
+                        help="Rows in the cleaned file, out of every row in the file you uploaded.")
+        cards[1].metric("Junk rows", junk_removed, border=True,
+                        help="Removed: title rows above the header, plus blank, subtotal and total rows.")
+        cards[2].metric("Duplicates", pipe.dup_removed, border=True,
+                        help="Duplicate rows removed. Only if you chose to remove them in the Duplicates step.")
         cards[3].metric("Cells fixed", len(changes), border=True,
                         help=f"{dates_fixed} date(s) standardized and {names_fixed} name(s) merged.")
-        cards[4].metric("Missing values", pipe.missing_report.total_missing, border=True,
-                        help="Found and reported. They are not filled in or deleted.")
+        cards[4].metric("Missing", pipe.missing_report.total_missing, border=True,
+                        help="Missing values found and reported. They are not filled in or deleted.")
 
         clean_tab, changes_tab = st.tabs([
             ":material/table_chart: Cleaned file",

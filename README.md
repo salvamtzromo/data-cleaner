@@ -2,7 +2,7 @@
 
 **An AI-assisted web app that automatically diagnoses and cleans messy CSV/Excel files** — inconsistent dates, duplicate rows, missing values, and inconsistent entity names (e.g. "Acme Inc" vs "ACME") — with a human confirming every real decision.
 
-🔗 **[Try it live →](https://salvador-data-cleaner.streamlit.app)**  ·  🧪 64 passing tests  ·  🐍 Python · Pandas · Streamlit
+🔗 **[Try it live →](https://salvador-data-cleaner.streamlit.app)**  ·  🧪 75 passing tests  ·  🐍 Python · Pandas · Streamlit
 
 ![Data Cleaner demo](docs/demo.gif)
 
@@ -20,6 +20,9 @@ Data analysts spend an estimated 80% of their time cleaning data before they can
 - ❓ **Missing-value detection** — reports blanks, whitespace, and placeholder text like "N/A"
 - 🔗 **Fuzzy entity matching** — recognizes "Acme Inc" / "ACME" / "Acme, Inc." as the same entity using a 3-tier confidence system, reserving AI judgment only for genuinely ambiguous matches
 - 🧾 **Full audit trail** — every decision is logged; the exported report is generated directly from that log
+- 🟩 **Before/after view** — summary cards, changed cells highlighted in green, and a list of every change (old value → new value)
+- 📑 **Excel workbooks with several tabs** — pick which sheet to clean instead of only the first one
+- ▶️ **One-click sample data** — try every step on a deliberately messy sales report, no file needed
 
 ## Core principle
 
@@ -30,3 +33,16 @@ Deterministic code does all exact, rule-based work (format standardization, exac
 `Python` `Pandas` `Streamlit` `rapidfuzz` `pytest` `Anthropic API (optional, off by default)`
 
 ## Architecture
+
+| File | What it does |
+|---|---|
+| `app.py` | Streamlit UI: one step at a time in the sidebar, a store that remembers every decision, and a single `compute()` that rebuilds the cleaned file, log and report from those decisions |
+| `data_cleaner/ingest.py` | Reads CSV or Excel (any sheet), finds the real header row and removes title, blank and total rows |
+| `data_cleaner/missing.py` | Finds blanks, whitespace-only cells and placeholders like "N/A" |
+| `data_cleaner/duplicates.py` | Finds exact and near-duplicate rows |
+| `data_cleaner/dates.py` | Standardizes dates to YYYY-MM-DD and flags day/month order it can't be sure of |
+| `data_cleaner/entity_matching.py` | Groups spellings of the same name with rapidfuzz; AI only weighs in on the ambiguous middle tier |
+| `data_cleaner/compare.py` | Compares the data before and after cleaning, cell by cell, for the before/after view |
+| `data_cleaner/audit.py`, `report.py` | The activity log, and the plain-English report generated from it |
+| `tests/` | 75 pytest tests, including runs of the full app with Streamlit's AppTest |
+
