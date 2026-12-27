@@ -83,7 +83,19 @@ class IngestResult:
     message: str = ""
 
 
-def read_raw(data: bytes, filename: str) -> pd.DataFrame:
+def list_sheets(data: bytes, filename: str) -> list[str]:
+    """Names of the sheets (tabs) in an Excel file, in workbook order.
+
+    CSV files have no sheets, so they return an empty list. The app uses this
+    to let the user pick which tab to clean, instead of always taking the
+    first one (a workbook often keeps one table per tab, e.g. one per team).
+    """
+    if filename.lower().endswith(".csv"):
+        return []
+    return list(pd.ExcelFile(io.BytesIO(data)).sheet_names)
+
+
+def read_raw(data: bytes, filename: str, sheet_name: Optional[str] = None) -> pd.DataFrame:
     """Read an uploaded file into a header-LESS string DataFrame.
 
     Crucially this does NOT assume any header (unlike pd.read_csv's default).
@@ -104,8 +116,10 @@ def read_raw(data: bytes, filename: str) -> pd.DataFrame:
         padded = [r + [""] * (width - len(r)) for r in rows]
         return pd.DataFrame(padded, dtype="object")
     # Excel is already a rectangular grid, so header=None is enough.
+    # sheet_name=None means "the first sheet" (pandas' own default is 0).
     return pd.read_excel(
-        io.BytesIO(data), header=None, dtype=str, keep_default_na=False
+        io.BytesIO(data), sheet_name=0 if sheet_name is None else sheet_name,
+        header=None, dtype=str, keep_default_na=False,
     )
 
 

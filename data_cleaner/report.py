@@ -33,7 +33,8 @@ def build_report(audit: AuditLog) -> str:
 
     source = audit.first(ACTION_SOURCE)
     filename = source.details.get("filename", "(unknown file)") if source else "(unknown file)"
-    lines.append(f"# Data-cleaning report — {filename}")
+    sheet = source.details.get("sheet") if source else None
+    lines.append(f"# Data-cleaning report — {filename}" + (f" (sheet: {sheet})" if sheet else ""))
     lines.append("")
     if source:
         lines.append(

@@ -12,11 +12,14 @@ assertions read `session_state["cleaned" | "audit_log" | "report_md"]` rather
 than depending on which section happens to be visible.
 """
 
+import io
 from pathlib import Path
 
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _upload(at: AppTest, name: str, data: bytes) -> AppTest:
@@ -384,3 +387,44 @@ def test_removing_a_date_column_clears_its_decision_so_readding_starts_fresh():
     )
     assert date_a_entry.details["status"] == "pending"
     assert at.radio(key="w_date_order_date_a").value == "Not yet decided"
+
+
+def test_sample_data_button_loads_the_demo_file_and_runs_every_step():
+    # Visitors to the live app rarely have a messy file handy. One click must
+    # load the bundled sample and run the same pipeline as a real upload.
+    at = AppTest.from_file(str(APP_PATH), default_timeout=60)
+    at.run()
+    at.button(key="load_sample").click()
+    at.run()
+
+    assert not at.exception
+    assert at.session_state["file_name"] == "demo_sales.csv"
+    # Header row found, 3 junk rows (blank + SUBTOTAL + TOTAL) dropped.
+    assert len(at.session_state["cleaned"]) == 12
+    assert "demo_sales.csv" in _report(at)
+
+
+def test_excel_with_two_sheets_lets_you_pick_which_one_to_clean():
+    # Workbooks often keep one table per tab (one per team, per month...).
+    # The app must not silently clean only the first tab: it offers a picker,
+    # and choosing another tab cleans that tab instead.
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        pd.DataFrame({"name": ["Ana Ruiz", "Ben Cole"], "grad_year": ["2019", "2020"]}).to_excel(
+            writer, sheet_name="Soccer", index=False)
+        pd.DataFrame({"name": ["Cam Diaz", "Dee Park", "Eli Ford"],
+                      "grad_year": ["2021", "2022", "2023"]}).to_excel(
+            writer, sheet_name="Tennis", index=False)
+
+    at = AppTest.from_file(str(APP_PATH), default_timeout=60)
+    at.run()
+    at.get("file_uploader")[0].upload("teams.xlsx", buffer.getvalue(), XLSX_MIME)
+    at.run()
+    assert not at.exception
+    assert at.session_state["cleaned"]["name"].tolist() == ["Ana Ruiz", "Ben Cole"]
+
+    at.selectbox(key="sheet_choice").select("Tennis").run()
+
+    assert not at.exception
+    assert at.session_state["cleaned"]["name"].tolist() == ["Cam Diaz", "Dee Park", "Eli Ford"]
+    assert "(sheet: Tennis)" in _report(at)

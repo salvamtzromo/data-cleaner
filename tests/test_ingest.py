@@ -7,11 +7,12 @@ every junk row is excluded — while real records (including ones with missing
 values) are preserved.
 """
 
+import io
 from pathlib import Path
 
 import pandas as pd
 
-from data_cleaner.ingest import find_header_row, ingest, read_raw
+from data_cleaner.ingest import find_header_row, ingest, list_sheets, read_raw
 
 SAMPLE = Path(__file__).resolve().parents[1] / "data" / "samples" / "complicated_test_data.csv"
 
@@ -130,3 +131,37 @@ def test_find_header_row_reports_none_when_unresolvable():
     idx, message = find_header_row(df)
     assert idx is None
     assert "header" in message.lower()
+
+
+# --- Excel files with several sheets (tabs) ---------------------------------
+
+
+def _two_sheet_workbook() -> bytes:
+    """An .xlsx with two tabs holding different tables, like one tab per team."""
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        pd.DataFrame({"name": ["Ana", "Ben"], "grad_year": ["2019", "2020"]}).to_excel(
+            writer, sheet_name="Soccer", index=False)
+        pd.DataFrame({"name": ["Cam", "Dee", "Eli"], "grad_year": ["2021", "2022", "2023"]}).to_excel(
+            writer, sheet_name="Tennis", index=False)
+    return buffer.getvalue()
+
+
+def test_list_sheets_returns_every_tab_in_order():
+    assert list_sheets(_two_sheet_workbook(), "teams.xlsx") == ["Soccer", "Tennis"]
+
+
+def test_list_sheets_is_empty_for_a_csv():
+    assert list_sheets(SAMPLE.read_bytes(), "complicated_test_data.csv") == []
+
+
+def test_read_raw_reads_the_chosen_sheet():
+    raw = read_raw(_two_sheet_workbook(), "teams.xlsx", sheet_name="Tennis")
+    # Header row + 3 players, all read as text with no header assumed yet.
+    assert raw.shape == (4, 2)
+    assert raw.iloc[1, 0] == "Cam"
+
+
+def test_read_raw_without_a_sheet_reads_the_first_one():
+    raw = read_raw(_two_sheet_workbook(), "teams.xlsx")
+    assert raw.iloc[1, 0] == "Ana"

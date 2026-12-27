@@ -57,7 +57,7 @@ from data_cleaner.entity_matching import (
     find_entity_matches,
     make_anthropic_assessor,
 )
-from data_cleaner.ingest import ingest, read_raw
+from data_cleaner.ingest import ingest, list_sheets, read_raw
 from data_cleaner.missing import find_missing
 from data_cleaner.report import build_report
 
@@ -159,9 +159,15 @@ STATUS_BADGE = {
 # --------------------------------------------------------------------------- #
 
 @st.cache_data(show_spinner=False)
-def read_raw_cached(data: bytes, filename: str) -> pd.DataFrame:
+def read_raw_cached(data: bytes, filename: str, sheet_name: Optional[str] = None) -> pd.DataFrame:
     """Read uploaded bytes into the header-less raw grid (see ingest.read_raw)."""
-    return read_raw(data, filename)
+    return read_raw(data, filename, sheet_name)
+
+
+@st.cache_data(show_spinner=False)
+def list_sheets_cached(data: bytes, filename: str) -> list:
+    """Sheet (tab) names of an Excel upload; [] for a CSV."""
+    return list_sheets(data, filename)
 
 
 def file_identity(data: bytes, filename: str) -> str:
@@ -297,14 +303,16 @@ class Pipeline:
     report: str
 
 
-def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str) -> Pipeline:
+def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
+            sheet: Optional[str] = None) -> Pipeline:
     """Rebuild the full pipeline from the current decisions. Pure w.r.t. widgets."""
     raw_df = ingest_result.data
     audit = AuditLog()
+    sheet_note = f", sheet `{sheet}`" if sheet else ""
     audit.record(
         ACTION_SOURCE,
-        f"Loaded `{filename}` ({raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns, raw).",
-        filename=filename, rows=raw_grid.shape[0], cols=raw_grid.shape[1],
+        f"Loaded `{filename}`{sheet_note} ({raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns, raw).",
+        filename=filename, sheet=sheet, rows=raw_grid.shape[0], cols=raw_grid.shape[1],
     )
     audit.record(
         ACTION_HEADER,
@@ -499,14 +507,27 @@ st.session_state.setdefault("confirmed_header_row", None)
 st.session_state.setdefault("ingest_file_key", None)
 st.session_state.setdefault("file_bytes", None)
 st.session_state.setdefault("file_name", None)
+st.session_state.setdefault("sheet_name", None)  # which tab of an Excel file is being cleaned
 st.session_state.setdefault("entity_ai_cache", {})
 dec = st.session_state.dec
 
 
-def reset_for_new_file(key: str) -> None:
-    st.session_state.ingest_file_key = key
+def reset_decisions() -> None:
+    """Forget every decision (header choice included), keeping the file."""
     st.session_state.confirmed_header_row = None
     st.session_state.dec = default_decisions()
+
+
+def reset_for_new_file(key: str) -> None:
+    st.session_state.ingest_file_key = key
+    reset_decisions()
+
+
+def switch_sheet() -> None:
+    """on_change for the sheet picker. Another tab is another table, so its
+    header, duplicates, dates and merges are decided from scratch."""
+    st.session_state.sheet_name = st.session_state.sheet_choice
+    reset_decisions()
 
 
 def load_file(data: bytes, name: str) -> None:
@@ -520,6 +541,11 @@ def load_file(data: bytes, name: str) -> None:
         reset_for_new_file(key)
         st.session_state.file_bytes = data
         st.session_state.file_name = name
+        # An Excel file starts on its first sheet; the Upload step lets the
+        # user switch when there is more than one.
+        sheets = list_sheets_cached(data, name)
+        st.session_state.sheet_name = sheets[0] if sheets else None
+        st.session_state.pop("sheet_choice", None)
         st.rerun()
 
 
@@ -534,8 +560,11 @@ header_ready = False
 header_needs_input = False
 pipe: Optional[Pipeline] = None
 
+sheets: list = []
 if has_file:
-    raw_grid = read_raw_cached(st.session_state.file_bytes, st.session_state.file_name)
+    sheets = list_sheets_cached(st.session_state.file_bytes, st.session_state.file_name)
+    raw_grid = read_raw_cached(st.session_state.file_bytes, st.session_state.file_name,
+                               st.session_state.sheet_name)
     auto = ingest(raw_grid)
     if st.session_state.confirmed_header_row is not None:
         ingest_result = ingest(raw_grid, header_row=st.session_state.confirmed_header_row)
@@ -549,7 +578,8 @@ if has_file:
     if header_ready:
         if dec["date_cols"] is None:
             dec["date_cols"] = suggest_date_columns(ingest_result.data)
-        pipe = compute(dec, raw_grid, ingest_result, st.session_state.file_name)
+        pipe = compute(dec, raw_grid, ingest_result, st.session_state.file_name,
+                       st.session_state.sheet_name if len(sheets) > 1 else None)
         # Persist outputs so any section (and tests) can read the current result.
         st.session_state.cleaned = pipe.cleaned
         st.session_state.audit_log = pipe.audit
@@ -670,6 +700,15 @@ if active == STEP_UPLOAD:
 
         if has_file:
             st.success(f"Loaded **{st.session_state.file_name}**.", icon=":material/check_circle:")
+            if len(sheets) > 1:
+                # Workbooks often keep one table per tab (one per team, month,
+                # region...). Cleaning used to read only the first tab.
+                st.selectbox(
+                    f"This workbook has {len(sheets)} sheets. Which one should be cleaned?",
+                    sheets, index=sheets.index(st.session_state.sheet_name),
+                    key="sheet_choice", on_change=switch_sheet,
+                    help="Switching sheets starts that sheet's decisions fresh.",
+                )
             st.caption(f"{raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns (raw, before header detection).")
             st.dataframe(raw_grid.head(15), width="stretch")
             st.caption("Next: confirm the header row in **Header & junk removal**.")
@@ -1021,6 +1060,8 @@ elif active == STEP_LOG:
         st.space("medium")
         st.subheader("Download")
         stem = st.session_state.file_name.rsplit(".", 1)[0]
+        if len(sheets) > 1:
+            stem += "_" + str(st.session_state.sheet_name).replace(" ", "_")
         with st.container(horizontal=True):
             st.download_button("Cleaned CSV", data=to_csv_bytes(pipe.cleaned),
                                file_name=f"{stem}_cleaned.csv", mime="text/csv",
