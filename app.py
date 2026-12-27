@@ -31,6 +31,7 @@ import hashlib
 import io
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -46,6 +47,7 @@ from data_cleaner.audit import (
     ACTION_SOURCE,
     AuditLog,
 )
+from data_cleaner.compare import cell_changes, highlight_mask
 from data_cleaner.dates import standardize_dates
 from data_cleaner.duplicates import find_duplicates
 from data_cleaner.entity_matching import (
@@ -55,7 +57,7 @@ from data_cleaner.entity_matching import (
     find_entity_matches,
     make_anthropic_assessor,
 )
-from data_cleaner.ingest import ingest, read_raw
+from data_cleaner.ingest import ingest, list_sheets, read_raw
 from data_cleaner.missing import find_missing
 from data_cleaner.report import build_report
 
@@ -66,6 +68,10 @@ _ORDER_LABELS = {
     "Month-first — 03/04 = March 4 (MM/DD/YYYY)": "monthfirst",
 }
 _DATE_NAME_HINTS = ("date", "day", "dob", "time", "_at", "created", "updated")
+# The cleaned-file preview highlights changed cells in the theme's green, and
+# shows at most this many rows (the download always has every row).
+CHANGED_CELL_CSS = "background-color: #dcfce7; color: #14532d"
+MAX_PREVIEW_ROWS = 500
 
 # Step identifiers, their labels, and the icons shown in the sidebar.
 STEP_UPLOAD = "upload"
@@ -89,6 +95,37 @@ STEP_LABELS = {
 }
 STEP_ORDER = list(STEP_LABELS.keys())
 
+# Shorter names for the sidebar buttons, so none of them get cut off. The full
+# names above stay as the page titles.
+SIDEBAR_LABELS = {
+    STEP_UPLOAD: "Upload",
+    STEP_HEADER: "Headers & junk",
+    STEP_MISSING: "Missing values",
+    STEP_DUPES: "Duplicates",
+    STEP_DATES: "Dates",
+    STEP_ENTITY: "Entity matching",
+    STEP_RESULT: "Cleaned result",
+    STEP_LOG: "Log & download",
+}
+
+# A small, deliberately messy file that ships with the app, so a visitor with
+# no messy file of their own can still see every step do something: title rows,
+# blank and total rows, two missing values, an exact and a near duplicate,
+# mixed date formats, and company names written several ways.
+SAMPLE_PATH = Path(__file__).resolve().parent / "data" / "samples" / "demo_sales.csv"
+
+# What the app fixes, shown on the first screen (icon, title, one-line example).
+FEATURES = [
+    (":material/table_rows:", "Headers & junk rows",
+     "Finds the real header under title rows and drops blank, subtotal and total lines."),
+    (":material/calendar_month:", "Messy dates",
+     "Turns every date into YYYY-MM-DD, and asks you when 03/04 could mean two things."),
+    (":material/content_copy:", "Duplicates",
+     "Flags repeated rows, even with different spacing or capitals. You decide what goes."),
+    (":material/merge:", "Name variations",
+     "Sees that \"Acme Inc\", \"ACME\" and \"Acme, Inc.\" are one company and suggests a merge."),
+]
+
 # Status values and how each renders (sidebar button icon + main-area badge).
 STATUS_LOCKED = "locked"
 STATUS_TODO = "todo"          # available, nothing done yet / optional
@@ -100,6 +137,15 @@ STATUS_ICON = {
     STATUS_TODO: ":material/radio_button_unchecked:",
     STATUS_ATTENTION: ":material/error:",
     STATUS_DONE: ":material/check_circle:",
+}
+# Colored version of each icon for the sidebar, so "done" and "needs your
+# input" stand out at a glance (the active step's button keeps a plain icon,
+# since it sits on the indigo background).
+STATUS_ICON_COLORED = {
+    STATUS_LOCKED: ":material/lock:",
+    STATUS_TODO: ":gray[:material/radio_button_unchecked:]",
+    STATUS_ATTENTION: ":orange[:material/error:]",
+    STATUS_DONE: ":green[:material/check_circle:]",
 }
 STATUS_BADGE = {
     STATUS_TODO: ("Optional", "gray", ":material/radio_button_unchecked:"),
@@ -113,9 +159,15 @@ STATUS_BADGE = {
 # --------------------------------------------------------------------------- #
 
 @st.cache_data(show_spinner=False)
-def read_raw_cached(data: bytes, filename: str) -> pd.DataFrame:
+def read_raw_cached(data: bytes, filename: str, sheet_name: Optional[str] = None) -> pd.DataFrame:
     """Read uploaded bytes into the header-less raw grid (see ingest.read_raw)."""
-    return read_raw(data, filename)
+    return read_raw(data, filename, sheet_name)
+
+
+@st.cache_data(show_spinner=False)
+def list_sheets_cached(data: bytes, filename: str) -> list:
+    """Sheet (tab) names of an Excel upload; [] for a CSV."""
+    return list_sheets(data, filename)
 
 
 def file_identity(data: bytes, filename: str) -> str:
@@ -251,14 +303,16 @@ class Pipeline:
     report: str
 
 
-def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str) -> Pipeline:
+def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
+            sheet: Optional[str] = None) -> Pipeline:
     """Rebuild the full pipeline from the current decisions. Pure w.r.t. widgets."""
     raw_df = ingest_result.data
     audit = AuditLog()
+    sheet_note = f", sheet `{sheet}`" if sheet else ""
     audit.record(
         ACTION_SOURCE,
-        f"Loaded `{filename}` ({raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns, raw).",
-        filename=filename, rows=raw_grid.shape[0], cols=raw_grid.shape[1],
+        f"Loaded `{filename}`{sheet_note} ({raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns, raw).",
+        filename=filename, sheet=sheet, rows=raw_grid.shape[0], cols=raw_grid.shape[1],
     )
     audit.record(
         ACTION_HEADER,
@@ -453,14 +507,46 @@ st.session_state.setdefault("confirmed_header_row", None)
 st.session_state.setdefault("ingest_file_key", None)
 st.session_state.setdefault("file_bytes", None)
 st.session_state.setdefault("file_name", None)
+st.session_state.setdefault("sheet_name", None)  # which tab of an Excel file is being cleaned
 st.session_state.setdefault("entity_ai_cache", {})
 dec = st.session_state.dec
 
 
-def reset_for_new_file(key: str) -> None:
-    st.session_state.ingest_file_key = key
+def reset_decisions() -> None:
+    """Forget every decision (header choice included), keeping the file."""
     st.session_state.confirmed_header_row = None
     st.session_state.dec = default_decisions()
+
+
+def reset_for_new_file(key: str) -> None:
+    st.session_state.ingest_file_key = key
+    reset_decisions()
+
+
+def switch_sheet() -> None:
+    """on_change for the sheet picker. Another tab is another table, so its
+    header, duplicates, dates and merges are decided from scratch."""
+    st.session_state.sheet_name = st.session_state.sheet_choice
+    reset_decisions()
+
+
+def load_file(data: bytes, name: str) -> None:
+    """Make `data` the current file. Used by the uploader and the sample button.
+
+    A different file (by name + content) resets every decision, exactly as a
+    fresh upload always has. Loading the same file again changes nothing.
+    """
+    key = file_identity(data, name)
+    if st.session_state.ingest_file_key != key:
+        reset_for_new_file(key)
+        st.session_state.file_bytes = data
+        st.session_state.file_name = name
+        # An Excel file starts on its first sheet; the Upload step lets the
+        # user switch when there is more than one.
+        sheets = list_sheets_cached(data, name)
+        st.session_state.sheet_name = sheets[0] if sheets else None
+        st.session_state.pop("sheet_choice", None)
+        st.rerun()
 
 
 # --------------------------------------------------------------------------- #
@@ -474,8 +560,11 @@ header_ready = False
 header_needs_input = False
 pipe: Optional[Pipeline] = None
 
+sheets: list = []
 if has_file:
-    raw_grid = read_raw_cached(st.session_state.file_bytes, st.session_state.file_name)
+    sheets = list_sheets_cached(st.session_state.file_bytes, st.session_state.file_name)
+    raw_grid = read_raw_cached(st.session_state.file_bytes, st.session_state.file_name,
+                               st.session_state.sheet_name)
     auto = ingest(raw_grid)
     if st.session_state.confirmed_header_row is not None:
         ingest_result = ingest(raw_grid, header_row=st.session_state.confirmed_header_row)
@@ -489,7 +578,8 @@ if has_file:
     if header_ready:
         if dec["date_cols"] is None:
             dec["date_cols"] = suggest_date_columns(ingest_result.data)
-        pipe = compute(dec, raw_grid, ingest_result, st.session_state.file_name)
+        pipe = compute(dec, raw_grid, ingest_result, st.session_state.file_name,
+                       st.session_state.sheet_name if len(sheets) > 1 else None)
         # Persist outputs so any section (and tests) can read the current result.
         st.session_state.cleaned = pipe.cleaned
         st.session_state.audit_log = pipe.audit
@@ -513,27 +603,19 @@ with st.sidebar:
     for step in STEP_ORDER:
         status = statuses[step]
         active = dec["active_step"] == step
-        nav_col, done_col = st.columns([5, 1], vertical_alignment="center")
-        with nav_col:
-            if st.button(
-                STEP_LABELS[step],
-                icon=STATUS_ICON[status],
-                key=f"nav_{step}",
-                type="primary" if active else "secondary",
-                width="stretch",
-                disabled=status == STATUS_LOCKED,
-            ):
-                dec["active_step"] = step
-                st.rerun()
-        with done_col:
-            # A distinct green checkmark for genuinely complete steps — separate
-            # from the button's own icon, so "done" reads differently at a
-            # glance from "locked" or "needs input" rather than blending in.
-            # (No `help=` tooltip here: the legend caption below the step list
-            # already explains what each icon means, so a tooltip would just
-            # duplicate it.)
-            if status == STATUS_DONE:
-                st.markdown(":green[:material/check_circle:]")
+        # One full-width button per step with ONE status icon. On the active
+        # step the icon is plain (white on indigo); elsewhere it is colored, so
+        # "done" (green) and "needs your input" (orange) stand out at a glance.
+        icon = STATUS_ICON[status] if active else STATUS_ICON_COLORED[status]
+        if st.button(
+            f"{icon}&nbsp; {SIDEBAR_LABELS[step]}",
+            key=f"nav_{step}",
+            type="primary" if active else "secondary",
+            width="stretch",
+            disabled=status == STATUS_LOCKED,
+        ):
+            dec["active_step"] = step
+            st.rerun()
     st.space("medium")
     st.caption(
         ":material/lock: locked · :material/error: needs input · "
@@ -600,24 +682,48 @@ active = dec["active_step"]
 if active == STEP_UPLOAD:
     with st.container(border=True):
         section_header(STEP_UPLOAD)
+        if not has_file:
+            # First screen: say what the app does before asking for a file.
+            st.markdown(
+                "Turn a messy spreadsheet into a clean file, plus a plain-English report "
+                "of every change. **Nothing changes without your OK.**"
+            )
+            for column, (icon, title, text) in zip(st.columns(len(FEATURES)), FEATURES):
+                with column.container(border=True, height="stretch"):
+                    st.markdown(f"{icon} **{title}**")
+                    st.caption(text)
+            st.space("small")
+
         uploaded = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx"])
         if uploaded is not None:
-            data = uploaded.getvalue()
-            key = file_identity(data, uploaded.name)
-            if st.session_state.ingest_file_key != key:
-                reset_for_new_file(key)
-                st.session_state.file_bytes = data
-                st.session_state.file_name = uploaded.name
-                st.rerun()
+            load_file(uploaded.getvalue(), uploaded.name)
 
         if has_file:
             st.success(f"Loaded **{st.session_state.file_name}**.", icon=":material/check_circle:")
+            if len(sheets) > 1:
+                # Workbooks often keep one table per tab (one per team, month,
+                # region...). Cleaning used to read only the first tab.
+                st.selectbox(
+                    f"This workbook has {len(sheets)} sheets. Which one should be cleaned?",
+                    sheets, index=sheets.index(st.session_state.sheet_name),
+                    key="sheet_choice", on_change=switch_sheet,
+                    help="Switching sheets starts that sheet's decisions fresh.",
+                )
             st.caption(f"{raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns (raw, before header detection).")
             st.dataframe(raw_grid.head(15), width="stretch")
             st.caption("Next: confirm the header row in **Header & junk removal**.")
         else:
-            st.info("Choose a file to begin. Try `data/samples/complicated_test_data.csv`.",
-                    icon=":material/upload_file:")
+            # No file handy (most people trying the live app): one click loads
+            # the bundled sample, which goes through the exact same steps.
+            button_col, text_col = st.columns([1, 3], vertical_alignment="center")
+            with button_col:
+                if st.button("Try it with sample data", icon=":material/science:",
+                             type="primary", key="load_sample", width="stretch"):
+                    load_file(SAMPLE_PATH.read_bytes(), SAMPLE_PATH.name)
+            text_col.caption(
+                "No file handy? Load a small sales report with title rows, totals, "
+                "mixed date formats, duplicates and company names written several ways."
+            )
 
 
 elif active == STEP_HEADER:
@@ -893,13 +999,56 @@ elif active == STEP_ENTITY:
 elif active == STEP_RESULT:
     with st.container(border=True):
         section_header(STEP_RESULT)
-        a, b = st.columns(2)
-        a.metric("Rows", pipe.cleaned.shape[0],
-                 delta=pipe.cleaned.shape[0] - ingest_result.data.shape[0])
-        b.metric("Duplicates removed", pipe.dup_removed)
-        st.dataframe(pipe.cleaned.head(20), width="stretch")
-        st.caption("This reflects every decision currently in effect. Download it in "
-                   "**Activity log & download**.")
+        # Every cell that differs from the data after header & junk removal.
+        # The cards, the green highlights and the "What changed" list all come
+        # from this one comparison, so they always agree with each other.
+        changes = cell_changes(ingest_result.data, pipe.cleaned)
+        date_cols = {r["column"] for r in pipe.date_results if r["applied"] is not None}
+        dates_fixed = int(changes["column"].isin(date_cols).sum())
+        names_fixed = int(changes["column"].isin(pipe.entity_columns).sum())
+        junk_removed = len(ingest_result.dropped_metadata) + len(ingest_result.dropped_junk)
+
+        # The whole cleaning at a glance, before any table. Labels are kept
+        # short so the five cards still fit on a laptop screen with the
+        # sidebar open; the (?) tooltips carry the details.
+        cards = st.columns(5)
+        cards[0].metric("Rows kept", pipe.cleaned.shape[0], border=True,
+                        delta=f"of {raw_grid.shape[0]} in your file", delta_color="off", delta_arrow="off",
+                        help="Rows in the cleaned file, out of every row in the file you uploaded.")
+        cards[1].metric("Junk rows", junk_removed, border=True,
+                        help="Removed: title rows above the header, plus blank, subtotal and total rows.")
+        cards[2].metric("Duplicates", pipe.dup_removed, border=True,
+                        help="Duplicate rows removed. Only if you chose to remove them in the Duplicates step.")
+        cards[3].metric("Cells fixed", len(changes), border=True,
+                        help=f"{dates_fixed} date(s) standardized and {names_fixed} name(s) merged.")
+        cards[4].metric("Missing", pipe.missing_report.total_missing, border=True,
+                        help="Missing values found and reported. They are not filled in or deleted.")
+
+        clean_tab, changes_tab = st.tabs([
+            ":material/table_chart: Cleaned file",
+            f":material/compare_arrows: What changed ({len(changes)})",
+        ])
+        with clean_tab:
+            shown = pipe.cleaned.head(MAX_PREVIEW_ROWS)
+            css = highlight_mask(shown, changes).map(lambda changed: CHANGED_CELL_CSS if changed else "")
+            st.dataframe(shown.style.apply(lambda _: css, axis=None), width="stretch")
+            note = "Green cells were changed by the cleaning."
+            if len(pipe.cleaned) > MAX_PREVIEW_ROWS:
+                note += f" Showing the first {MAX_PREVIEW_ROWS} of {len(pipe.cleaned)} rows."
+            st.caption(note + " Download the full file in **Activity log & download**.")
+        with changes_tab:
+            if changes.empty:
+                st.info("No cells have changed yet. Dates you standardize and names you merge "
+                        "will show up here, old value next to new.", icon=":material/info:")
+            else:
+                st.dataframe(
+                    changes, width="stretch", hide_index=True,
+                    column_config={
+                        "row": st.column_config.NumberColumn("Row", format="%d"),
+                        "column": "Column", "before": "Before", "after": "After",
+                    },
+                )
+                st.caption("Rows removed as duplicates aren't listed here. The activity log has them.")
 
 
 elif active == STEP_LOG:
@@ -914,6 +1063,8 @@ elif active == STEP_LOG:
         st.space("medium")
         st.subheader("Download")
         stem = st.session_state.file_name.rsplit(".", 1)[0]
+        if len(sheets) > 1:
+            stem += "_" + str(st.session_state.sheet_name).replace(" ", "_")
         with st.container(horizontal=True):
             st.download_button("Cleaned CSV", data=to_csv_bytes(pipe.cleaned),
                                file_name=f"{stem}_cleaned.csv", mime="text/csv",
