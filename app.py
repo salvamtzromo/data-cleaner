@@ -31,6 +31,7 @@ import hashlib
 import io
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -89,6 +90,37 @@ STEP_LABELS = {
 }
 STEP_ORDER = list(STEP_LABELS.keys())
 
+# Shorter names for the sidebar buttons, so none of them get cut off. The full
+# names above stay as the page titles.
+SIDEBAR_LABELS = {
+    STEP_UPLOAD: "Upload",
+    STEP_HEADER: "Headers & junk",
+    STEP_MISSING: "Missing values",
+    STEP_DUPES: "Duplicates",
+    STEP_DATES: "Dates",
+    STEP_ENTITY: "Entity matching",
+    STEP_RESULT: "Cleaned result",
+    STEP_LOG: "Log & download",
+}
+
+# A small, deliberately messy file that ships with the app, so a visitor with
+# no messy file of their own can still see every step do something: title rows,
+# blank and total rows, two missing values, an exact and a near duplicate,
+# mixed date formats, and company names written several ways.
+SAMPLE_PATH = Path(__file__).resolve().parent / "data" / "samples" / "demo_sales.csv"
+
+# What the app fixes, shown on the first screen (icon, title, one-line example).
+FEATURES = [
+    (":material/table_rows:", "Headers & junk rows",
+     "Finds the real header under title rows and drops blank, subtotal and total lines."),
+    (":material/calendar_month:", "Messy dates",
+     "Turns every date into YYYY-MM-DD, and asks you when 03/04 could mean two things."),
+    (":material/content_copy:", "Duplicates",
+     "Flags repeated rows, even with different spacing or capitals. You decide what goes."),
+    (":material/merge:", "Name variations",
+     "Sees that \"Acme Inc\", \"ACME\" and \"Acme, Inc.\" are one company and suggests a merge."),
+]
+
 # Status values and how each renders (sidebar button icon + main-area badge).
 STATUS_LOCKED = "locked"
 STATUS_TODO = "todo"          # available, nothing done yet / optional
@@ -100,6 +132,15 @@ STATUS_ICON = {
     STATUS_TODO: ":material/radio_button_unchecked:",
     STATUS_ATTENTION: ":material/error:",
     STATUS_DONE: ":material/check_circle:",
+}
+# Colored version of each icon for the sidebar, so "done" and "needs your
+# input" stand out at a glance (the active step's button keeps a plain icon,
+# since it sits on the indigo background).
+STATUS_ICON_COLORED = {
+    STATUS_LOCKED: ":material/lock:",
+    STATUS_TODO: ":gray[:material/radio_button_unchecked:]",
+    STATUS_ATTENTION: ":orange[:material/error:]",
+    STATUS_DONE: ":green[:material/check_circle:]",
 }
 STATUS_BADGE = {
     STATUS_TODO: ("Optional", "gray", ":material/radio_button_unchecked:"),
@@ -463,6 +504,20 @@ def reset_for_new_file(key: str) -> None:
     st.session_state.dec = default_decisions()
 
 
+def load_file(data: bytes, name: str) -> None:
+    """Make `data` the current file. Used by the uploader and the sample button.
+
+    A different file (by name + content) resets every decision, exactly as a
+    fresh upload always has. Loading the same file again changes nothing.
+    """
+    key = file_identity(data, name)
+    if st.session_state.ingest_file_key != key:
+        reset_for_new_file(key)
+        st.session_state.file_bytes = data
+        st.session_state.file_name = name
+        st.rerun()
+
+
 # --------------------------------------------------------------------------- #
 # Resolve data + run the pipeline (every rerun, before rendering)
 # --------------------------------------------------------------------------- #
@@ -513,27 +568,19 @@ with st.sidebar:
     for step in STEP_ORDER:
         status = statuses[step]
         active = dec["active_step"] == step
-        nav_col, done_col = st.columns([5, 1], vertical_alignment="center")
-        with nav_col:
-            if st.button(
-                STEP_LABELS[step],
-                icon=STATUS_ICON[status],
-                key=f"nav_{step}",
-                type="primary" if active else "secondary",
-                width="stretch",
-                disabled=status == STATUS_LOCKED,
-            ):
-                dec["active_step"] = step
-                st.rerun()
-        with done_col:
-            # A distinct green checkmark for genuinely complete steps — separate
-            # from the button's own icon, so "done" reads differently at a
-            # glance from "locked" or "needs input" rather than blending in.
-            # (No `help=` tooltip here: the legend caption below the step list
-            # already explains what each icon means, so a tooltip would just
-            # duplicate it.)
-            if status == STATUS_DONE:
-                st.markdown(":green[:material/check_circle:]")
+        # One full-width button per step with ONE status icon. On the active
+        # step the icon is plain (white on indigo); elsewhere it is colored, so
+        # "done" (green) and "needs your input" (orange) stand out at a glance.
+        icon = STATUS_ICON[status] if active else STATUS_ICON_COLORED[status]
+        if st.button(
+            f"{icon}&nbsp; {SIDEBAR_LABELS[step]}",
+            key=f"nav_{step}",
+            type="primary" if active else "secondary",
+            width="stretch",
+            disabled=status == STATUS_LOCKED,
+        ):
+            dec["active_step"] = step
+            st.rerun()
     st.space("medium")
     st.caption(
         ":material/lock: locked · :material/error: needs input · "
@@ -600,15 +647,21 @@ active = dec["active_step"]
 if active == STEP_UPLOAD:
     with st.container(border=True):
         section_header(STEP_UPLOAD)
+        if not has_file:
+            # First screen: say what the app does before asking for a file.
+            st.markdown(
+                "Turn a messy spreadsheet into a clean file, plus a plain-English report "
+                "of every change. **Nothing changes without your OK.**"
+            )
+            for column, (icon, title, text) in zip(st.columns(len(FEATURES)), FEATURES):
+                with column.container(border=True, height="stretch"):
+                    st.markdown(f"{icon} **{title}**")
+                    st.caption(text)
+            st.space("small")
+
         uploaded = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx"])
         if uploaded is not None:
-            data = uploaded.getvalue()
-            key = file_identity(data, uploaded.name)
-            if st.session_state.ingest_file_key != key:
-                reset_for_new_file(key)
-                st.session_state.file_bytes = data
-                st.session_state.file_name = uploaded.name
-                st.rerun()
+            load_file(uploaded.getvalue(), uploaded.name)
 
         if has_file:
             st.success(f"Loaded **{st.session_state.file_name}**.", icon=":material/check_circle:")
@@ -616,8 +669,17 @@ if active == STEP_UPLOAD:
             st.dataframe(raw_grid.head(15), width="stretch")
             st.caption("Next: confirm the header row in **Header & junk removal**.")
         else:
-            st.info("Choose a file to begin. Try `data/samples/complicated_test_data.csv`.",
-                    icon=":material/upload_file:")
+            # No file handy (most people trying the live app): one click loads
+            # the bundled sample, which goes through the exact same steps.
+            button_col, text_col = st.columns([1, 3], vertical_alignment="center")
+            with button_col:
+                if st.button("Try it with sample data", icon=":material/science:",
+                             type="primary", key="load_sample", width="stretch"):
+                    load_file(SAMPLE_PATH.read_bytes(), SAMPLE_PATH.name)
+            text_col.caption(
+                "No file handy? Load a small sales report with title rows, totals, "
+                "mixed date formats, duplicates and company names written several ways."
+            )
 
 
 elif active == STEP_HEADER:

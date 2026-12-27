@@ -1,0 +1,20 @@
+Harbor Supply Co
+Quarterly Sales Report
+Period: April 2026
+
+order_id,customer,order_date,region,amount
+1001,Acme Inc,03/04/2026,North,100
+1002,Beta LLC,2026-04-05,South,200
+1003,ACME,05/04/2026,North,150
+1004,Gamma Co,13/04/2026,N/A,175
+1005,"Acme, Inc.",2026-04-14,North,90
+1006,Beta L.L.C.,15/04/2026,South,
+1007,Delta Ltd,2026-04-16,East,300
+1007,Delta Ltd,2026-04-16,East,300
+1008,gamma co,17/04/2026,West,120
+1009,Echo Partners,2026-04-18,East,80
+1009, echo partners ,2026-04-18,East,80
+1010,Delta Logistics,19/04/2026,East,210
+
+SUBTOTAL,,,,1805
+TOTAL,,,,1805
