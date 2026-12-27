@@ -47,6 +47,7 @@ from data_cleaner.audit import (
     ACTION_SOURCE,
     AuditLog,
 )
+from data_cleaner.compare import cell_changes, highlight_mask
 from data_cleaner.dates import standardize_dates
 from data_cleaner.duplicates import find_duplicates
 from data_cleaner.entity_matching import (
@@ -67,6 +68,10 @@ _ORDER_LABELS = {
     "Month-first — 03/04 = March 4 (MM/DD/YYYY)": "monthfirst",
 }
 _DATE_NAME_HINTS = ("date", "day", "dob", "time", "_at", "created", "updated")
+# The cleaned-file preview highlights changed cells in the theme's green, and
+# shows at most this many rows (the download always has every row).
+CHANGED_CELL_CSS = "background-color: #dcfce7; color: #14532d"
+MAX_PREVIEW_ROWS = 500
 
 # Step identifiers, their labels, and the icons shown in the sidebar.
 STEP_UPLOAD = "upload"
@@ -955,13 +960,53 @@ elif active == STEP_ENTITY:
 elif active == STEP_RESULT:
     with st.container(border=True):
         section_header(STEP_RESULT)
-        a, b = st.columns(2)
-        a.metric("Rows", pipe.cleaned.shape[0],
-                 delta=pipe.cleaned.shape[0] - ingest_result.data.shape[0])
-        b.metric("Duplicates removed", pipe.dup_removed)
-        st.dataframe(pipe.cleaned.head(20), width="stretch")
-        st.caption("This reflects every decision currently in effect. Download it in "
-                   "**Activity log & download**.")
+        # Every cell that differs from the data after header & junk removal.
+        # The cards, the green highlights and the "What changed" list all come
+        # from this one comparison, so they always agree with each other.
+        changes = cell_changes(ingest_result.data, pipe.cleaned)
+        date_cols = {r["column"] for r in pipe.date_results if r["applied"] is not None}
+        dates_fixed = int(changes["column"].isin(date_cols).sum())
+        names_fixed = int(changes["column"].isin(pipe.entity_columns).sum())
+        junk_removed = len(ingest_result.dropped_metadata) + len(ingest_result.dropped_junk)
+
+        # The whole cleaning at a glance, before any table.
+        cards = st.columns(5)
+        cards[0].metric("Rows", f"{raw_grid.shape[0]} → {pipe.cleaned.shape[0]}", border=True,
+                        help="Rows in your file → rows in the cleaned file.")
+        cards[1].metric("Junk rows removed", junk_removed, border=True,
+                        help="Title rows above the header, plus blank, subtotal and total rows.")
+        cards[2].metric("Duplicates removed", pipe.dup_removed, border=True,
+                        help="Only if you chose to remove them in the Duplicates step.")
+        cards[3].metric("Cells fixed", len(changes), border=True,
+                        help=f"{dates_fixed} date(s) standardized and {names_fixed} name(s) merged.")
+        cards[4].metric("Missing values", pipe.missing_report.total_missing, border=True,
+                        help="Found and reported. They are not filled in or deleted.")
+
+        clean_tab, changes_tab = st.tabs([
+            ":material/table_chart: Cleaned file",
+            f":material/compare_arrows: What changed ({len(changes)})",
+        ])
+        with clean_tab:
+            shown = pipe.cleaned.head(MAX_PREVIEW_ROWS)
+            css = highlight_mask(shown, changes).map(lambda changed: CHANGED_CELL_CSS if changed else "")
+            st.dataframe(shown.style.apply(lambda _: css, axis=None), width="stretch")
+            note = "Green cells were changed by the cleaning."
+            if len(pipe.cleaned) > MAX_PREVIEW_ROWS:
+                note += f" Showing the first {MAX_PREVIEW_ROWS} of {len(pipe.cleaned)} rows."
+            st.caption(note + " Download the full file in **Activity log & download**.")
+        with changes_tab:
+            if changes.empty:
+                st.info("No cells have changed yet. Dates you standardize and names you merge "
+                        "will show up here, old value next to new.", icon=":material/info:")
+            else:
+                st.dataframe(
+                    changes, width="stretch", hide_index=True,
+                    column_config={
+                        "row": st.column_config.NumberColumn("Row", format="%d"),
+                        "column": "Column", "before": "Before", "after": "After",
+                    },
+                )
+                st.caption("Rows removed as duplicates aren't listed here. The activity log has them.")
 
 
 elif active == STEP_LOG:
