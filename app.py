@@ -1,12 +1,12 @@
 """app.py — Streamlit UI for the data-cleaning pipeline.
 
 STRUCTURE (visual/organizational — the cleaning logic lives in data_cleaner/):
-- A sidebar lists the steps (Upload → Header → Missing → Duplicates → Dates →
-  Entity matching → Cleaned result → Activity log & download) as buttons with a
-  status icon each, so you can see at a glance what still needs attention and
-  jump straight to any available step. Steps whose prerequisites aren't met yet
-  (e.g. before the header is confirmed) are shown locked.
-- Only the selected step renders in the main area.
+- A sidebar lists the steps in three groups (your file, check for problems,
+  finish). Each step is a button with a status icon and what was found there
+  ("2 repeated"), so you can see at a glance what still needs you and jump
+  straight to it. Steps that can't run yet are disabled.
+- Only the selected step renders in the main area. Colors mean one thing
+  everywhere: red was removed, green was written by the cleaning.
 
 HOW STATE FLOWS (important, because navigation resets widget values):
 - Streamlit clears a widget's value when its section isn't rendered. So every
@@ -83,6 +83,16 @@ from data_cleaner.entity_matching import (
 from data_cleaner.ingest import ingest, list_sheets, read_raw
 from data_cleaner.missing import find_missing
 from data_cleaner.report import build_report
+from data_cleaner.ui import (
+    CELL_MISSING,
+    CELL_NEW,
+    CELL_REMOVED,
+    CSS,
+    chips,
+    example_sheet,
+    plural,
+    row_math,
+)
 
 # --- Small constants -------------------------------------------------------- #
 _UNDECIDED = "Not yet decided"
@@ -91,12 +101,23 @@ _ORDER_LABELS = {
     "Month-first — 03/04 = March 4 (MM/DD/YYYY)": "monthfirst",
 }
 _DATE_NAME_HINTS = ("date", "day", "dob", "time", "_at", "created", "updated")
-# The cleaned-file preview highlights changed cells in the theme's green, and
-# shows at most this many rows (the download always has every row).
-CHANGED_CELL_CSS = "background-color: #dcfce7; color: #14532d"
+# Tables on screen show at most this many rows (the download has every row).
 MAX_PREVIEW_ROWS = 500
 
-# Step identifiers, their labels, and the icons shown in the sidebar.
+# What to do with repeated rows. The keys are what the decision store and the
+# tests use; the values are what the person reads.
+DUP_CHOICES = {
+    "Do not remove — report only": "Keep every copy",
+    "Keep the first row of each group": "Keep the first copy and remove the rest",
+    "Keep the last row of each group": "Keep the last copy and remove the rest",
+}
+DATE_CHOICES = {
+    _UNDECIDED: "Not sure yet",
+    "Day-first — 03/04 = 3 April (DD/MM/YYYY)": "April 3 (day first)",
+    "Month-first — 03/04 = March 4 (MM/DD/YYYY)": "March 4 (month first)",
+}
+
+# Step identifiers, in order.
 STEP_UPLOAD = "upload"
 STEP_HEADER = "header"
 STEP_MISSING = "missing"
@@ -106,30 +127,46 @@ STEP_ENTITY = "entity"
 STEP_RESULT = "result"
 STEP_LOG = "log"
 
+# Short names: sidebar buttons and the Back / Next buttons.
 STEP_LABELS = {
     STEP_UPLOAD: "Upload",
-    STEP_HEADER: "Header & junk removal",
+    STEP_HEADER: "Extra rows",
     STEP_MISSING: "Missing values",
     STEP_DUPES: "Duplicates",
     STEP_DATES: "Dates",
-    STEP_ENTITY: "Entity matching",
-    STEP_RESULT: "Cleaned result",
-    STEP_LOG: "Activity log & download",
+    STEP_ENTITY: "Name spellings",
+    STEP_RESULT: "Clean file",
+    STEP_LOG: "Activity log",
 }
 STEP_ORDER = list(STEP_LABELS.keys())
 
-# Shorter names for the sidebar buttons, so none of them get cut off. The full
-# names above stay as the page titles.
-SIDEBAR_LABELS = {
-    STEP_UPLOAD: "Upload",
-    STEP_HEADER: "Headers & junk",
-    STEP_MISSING: "Missing values",
-    STEP_DUPES: "Duplicates",
-    STEP_DATES: "Dates",
-    STEP_ENTITY: "Entity matching",
-    STEP_RESULT: "Cleaned result",
-    STEP_LOG: "Log & download",
+# Page title, and one sentence that says what the step is for.
+STEP_INTRO = {
+    STEP_UPLOAD: ("Your file", "This is the sheet exactly as it came in, before any cleaning."),
+    STEP_HEADER: ("Extra rows",
+                  "Reports often have titles above the table, and blank or total rows inside it. "
+                  "Those aren't data, so they are taken out."),
+    STEP_MISSING: ("Missing values",
+                   "Empty cells, and stand-ins for empty like N/A, none or a dash. They are only "
+                   "pointed out. Nothing is filled in or deleted."),
+    STEP_DUPES: ("Duplicates",
+                 "Rows that appear more than once. Extra spaces and capital letters are ignored "
+                 "when comparing. You choose what happens to the copies."),
+    STEP_DATES: ("Dates",
+                 "Every date is written the same way: year, month, day (2026-04-03)."),
+    STEP_ENTITY: ("Name spellings",
+                  "The same name is often typed several ways, like Acme Inc, ACME and Acme, Inc. "
+                  "Pick a column and choose which spellings to combine. This step is optional."),
+    STEP_RESULT: ("Your clean file", "Check the result, then download it."),
+    STEP_LOG: ("Activity log",
+               "Everything that was done to your file, in order. The report is written from this list."),
 }
+# The sidebar groups the steps into the three things a person actually does.
+STEP_GROUPS = [
+    ("Your file", [STEP_UPLOAD]),
+    ("Check for problems", [STEP_HEADER, STEP_MISSING, STEP_DUPES, STEP_DATES, STEP_ENTITY]),
+    ("Finish", [STEP_RESULT, STEP_LOG]),
+]
 
 # A small, deliberately messy file that ships with the app, so a visitor with
 # no messy file of their own can still see every step do something: title rows,
@@ -137,44 +174,20 @@ SIDEBAR_LABELS = {
 # mixed date formats, and company names written several ways.
 SAMPLE_PATH = Path(__file__).resolve().parent / "data" / "samples" / "demo_sales.csv"
 
-# What the app fixes, shown on the first screen (icon, title, one-line example).
-FEATURES = [
-    (":material/table_rows:", "Headers & junk rows",
-     "Finds the real header under title rows and drops blank, subtotal and total lines."),
-    (":material/calendar_month:", "Messy dates",
-     "Turns every date into YYYY-MM-DD, and asks you when 03/04 could mean two things."),
-    (":material/content_copy:", "Duplicates",
-     "Flags repeated rows, even with different spacing or capitals. You decide what goes."),
-    (":material/merge:", "Name variations",
-     "Sees that \"Acme Inc\", \"ACME\" and \"Acme, Inc.\" are one company and suggests a merge."),
-]
-
-# Status values and how each renders (sidebar button icon + main-area badge).
 STATUS_LOCKED = "locked"
-STATUS_TODO = "todo"          # available, nothing done yet / optional
+STATUS_TODO = "todo"            # available, nothing done yet / optional
 STATUS_ATTENTION = "attention"  # a decision is waiting for the user
 STATUS_DONE = "done"
 
 STATUS_ICON = {
-    STATUS_LOCKED: ":material/lock:",
+    STATUS_LOCKED: ":material/radio_button_unchecked:",
     STATUS_TODO: ":material/radio_button_unchecked:",
     STATUS_ATTENTION: ":material/error:",
     STATUS_DONE: ":material/check_circle:",
 }
-# Colored version of each icon for the sidebar, so "done" and "needs your
-# input" stand out at a glance (the active step's button keeps a plain icon,
-# since it sits on the indigo background).
-STATUS_ICON_COLORED = {
-    STATUS_LOCKED: ":material/lock:",
-    STATUS_TODO: ":gray[:material/radio_button_unchecked:]",
-    STATUS_ATTENTION: ":orange[:material/error:]",
-    STATUS_DONE: ":green[:material/check_circle:]",
-}
-STATUS_BADGE = {
-    STATUS_TODO: ("Optional", "gray", ":material/radio_button_unchecked:"),
-    STATUS_ATTENTION: ("Needs your input", "orange", ":material/error:"),
-    STATUS_DONE: ("Done", "green", ":material/check_circle:"),
-}
+# The last two steps are places to go, not problems to solve.
+FINISH_ICON = {STEP_RESULT: ":material/table_view:", STEP_LOG: ":material/list_alt:"}
+STATUS_COLOR = {STATUS_ATTENTION: "orange", STATUS_DONE: "green"}
 
 
 # --------------------------------------------------------------------------- #
@@ -191,6 +204,49 @@ def read_raw_cached(data: bytes, filename: str, sheet_name: Optional[str] = None
 def list_sheets_cached(data: bytes, filename: str) -> list:
     """Sheet (tab) names of an Excel upload; [] for a CSV."""
     return list_sheets(data, filename)
+
+
+# The app reruns from top to bottom on every click. These three checks are the
+# slow ones on a big file and their answer only depends on the data, so keep it
+# between clicks. `max_entries` stops old files from piling up in memory.
+@st.cache_data(show_spinner="Reading your file...", max_entries=12)
+def ingest_cached(raw: pd.DataFrame, header_row: Optional[int] = None):
+    return ingest(raw, header_row=header_row)
+
+
+@st.cache_data(show_spinner="Looking for missing values...", max_entries=12)
+def find_missing_cached(df: pd.DataFrame):
+    return find_missing(df)
+
+
+@st.cache_data(show_spinner="Reading the dates...", max_entries=40)
+def standardize_dates_cached(column: pd.Series, force_order: Optional[str] = None):
+    return standardize_dates(column, force_order=force_order)
+
+
+@st.cache_data(show_spinner=False)
+def count_spelling_groups(values: tuple) -> int:
+    """How many names in a column look like they are spelled more than one way."""
+    return len(find_entity_matches(pd.Series(values)).high_confidence_groups)
+
+
+def suggest_name_columns(df: pd.DataFrame, skip: list) -> list:
+    """Columns worth checking for name spellings, as (column, number of names).
+
+    Only text columns with a manageable number of different values are scanned:
+    IDs, amounts and dates can't hold two spellings of the same name.
+    """
+    found = []
+    for col in df.columns:
+        if col in skip:
+            continue
+        values = tuple(sorted({str(v) for v in df[col].dropna() if str(v).strip()}))
+        if not 2 <= len(values) <= 500 or not all(any(ch.isalpha() for ch in v) for v in values):
+            continue
+        n = count_spelling_groups(values)
+        if n:
+            found.append((col, n))
+    return found
 
 
 def file_identity(data: bytes, filename: str) -> str:
@@ -230,7 +286,7 @@ def default_decisions() -> dict:
         "active_step": STEP_UPLOAD,
         "dup_scope": "Full row (all columns)",
         "dup_subset": [],
-        "dup_strategy_label": "Do not remove — report only",
+        "dup_strategy_label": None,  # None = not decided yet (nothing is removed)
         "date_cols": None,  # seeded from the data the first time it's known
         "date_order": {},   # column -> order label
         # Entity matching now supports MULTIPLE columns, like dates. Merge
@@ -334,21 +390,22 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
     sheet_note = f", sheet `{sheet}`" if sheet else ""
     audit.record(
         ACTION_SOURCE,
-        f"Loaded `{filename}`{sheet_note} ({raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns, raw).",
+        f"Loaded `{filename}`{sheet_note} with {plural(raw_grid.shape[0], 'row')} and "
+        f"{plural(raw_grid.shape[1], 'column')}.",
         filename=filename, sheet=sheet, rows=raw_grid.shape[0], cols=raw_grid.shape[1],
     )
     audit.record(
         ACTION_HEADER,
-        f"Header set to raw row {ingest_result.header_row}; removed "
-        f"{len(ingest_result.dropped_metadata)} metadata row(s) and "
-        f"{len(ingest_result.dropped_junk)} junk row(s).",
+        f"Found the column names on row {ingest_result.header_row + 1}. Removed "
+        f"{plural(len(ingest_result.dropped_metadata), 'title row')} above them and "
+        f"{plural(len(ingest_result.dropped_junk), 'blank or total row')}.",
         header_row=ingest_result.header_row,
         metadata_removed=len(ingest_result.dropped_metadata),
         junk=[[i, r] for i, r in ingest_result.dropped_junk],
     )
 
     # Missing (diagnosis only) --------------------------------------------
-    missing_report = find_missing(raw_df)
+    missing_report = find_missing_cached(raw_df)
     missing_cols = [
         {"name": c, "count": int(row["missing_count"]), "percent": row["missing_percent"]}
         for c, row in missing_report.column_summary.iterrows()
@@ -356,8 +413,8 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
     ]
     audit.record(
         ACTION_MISSING,
-        f"Diagnosed {missing_report.total_missing} missing value(s) across "
-        f"{len(missing_report.rows_with_missing)} row(s) (reported, not changed).",
+        f"Found {plural(missing_report.total_missing, 'missing value')} in "
+        f"{plural(len(missing_report.rows_with_missing), 'row')}. Nothing was filled in.",
         total=missing_report.total_missing,
         rows_with_missing=len(missing_report.rows_with_missing),
         columns=missing_cols,
@@ -368,6 +425,7 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
     dup_result = find_duplicates(raw_df, subset=subset)
     dup_scope_label = "all columns" if not subset else ", ".join(subset)
     dup_strategy = {
+        None: "none",
         "Do not remove — report only": "none",
         "Keep the first row of each group": "first",
         "Keep the last row of each group": "last",
@@ -380,10 +438,11 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
     audit.record(
         ACTION_DUPLICATES,
         (
-            f"No duplicate rows found (comparing {dup_scope_label})."
+            f"No repeated rows found (comparing {dup_scope_label})."
             if dup_result.duplicate_count == 0
-            else f"{dup_result.duplicate_count} duplicate row(s) in "
-            f"{len(dup_result.groups)} group(s); strategy '{dup_strategy}', removed {dup_removed}."
+            else f"Found {plural(len(dup_result.groups), 'row')} that appear more than once. "
+            + (f"Kept the {dup_strategy} copy of each and removed {plural(dup_removed, 'row')}."
+               if dup_removed else "Kept every copy.")
         ),
         count=dup_result.duplicate_count, groups=len(dup_result.groups),
         scope=dup_scope_label, strategy=dup_strategy, removed=dup_removed,
@@ -394,19 +453,19 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
     for col in (dec["date_cols"] or []):
         if col not in raw_df.columns:
             continue
-        res = standardize_dates(raw_df[col])
+        res = standardize_dates_cached(raw_df[col])
         user_resolved = res.needs_user_input
         if user_resolved:
             choice = dec["date_order"].get(col, _UNDECIDED)
             if choice == _UNDECIDED:
                 audit.record(
                     ACTION_DATE,
-                    f"`{col}`: order-ambiguous, left unchanged (no order chosen).",
+                    f"`{col}`: left unchanged. It isn't clear if the day or the month comes first.",
                     column=col, status="pending", order=None, ok=0, flagged=0,
                 )
                 date_results.append({"column": col, "status": "pending", "applied": None})
                 continue
-            res = standardize_dates(raw_df[col], force_order=_ORDER_LABELS[choice])
+            res = standardize_dates_cached(raw_df[col], force_order=_ORDER_LABELS[choice])
             order_used = _ORDER_LABELS[choice]
         else:
             order_used = res.column_order
@@ -417,13 +476,14 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
         status = "standardized" if user_resolved else "clean"
         audit.record(
             ACTION_DATE,
-            f"`{col}`: standardized {ok} value(s) to YYYY-MM-DD"
-            + (f", {flagged} could not be parsed." if flagged else "."),
+            f"`{col}`: {plural(ok, 'date')} now written as YYYY-MM-DD."
+            + (f" {flagged} could not be read and stayed as typed." if flagged else ""),
             column=col, status=status, order=order_used, ok=ok, flagged=flagged,
         )
         date_results.append({
             "column": col, "status": status, "order": order_used,
             "ok": ok, "flagged": flagged, "applied": applied,
+            "unread": raw_df.loc[res.row_status != "ok", col],
         })
 
     # Entity matching (one or more columns) -------------------------------
@@ -459,9 +519,7 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
         entity_mappings[col] = mapping
         audit.record(
             ACTION_ENTITY,
-            f"Entity matching on `{col}`: merged "
-            f"{high_merged} high-confidence group(s) and "
-            f"{ambiguous_merged} ambiguous pair(s).",
+            f"`{col}`: combined the spellings of {plural(high_merged + ambiguous_merged, 'name')}.",
             column=col, high_merged=high_merged, ambiguous_merged=ambiguous_merged,
         )
 
@@ -478,7 +536,7 @@ def compute(dec: dict, raw_grid: pd.DataFrame, ingest_result, filename: str,
 
     audit.record(
         ACTION_RESULT,
-        f"Produced cleaned file ({cleaned.shape[0]} rows × {cleaned.shape[1]} columns).",
+        f"Clean file ready with {plural(cleaned.shape[0], 'row')} and {plural(cleaned.shape[1], 'column')}.",
         rows=cleaned.shape[0], cols=cleaned.shape[1],
     )
     report = build_report(audit)
@@ -503,15 +561,16 @@ def compute_statuses(pipe: Optional[Pipeline], dec: dict, has_file: bool,
     if not header_ready or pipe is None:
         return s
     s[STEP_MISSING] = STATUS_DONE
-    if pipe.dup_result.duplicate_count == 0 or pipe.dup_strategy in ("first", "last"):
+    # "Keep every copy" is a real decision too, so it also counts as done.
+    if pipe.dup_result.duplicate_count == 0 or dec["dup_strategy_label"] is not None:
         s[STEP_DUPES] = STATUS_DONE
     else:
         s[STEP_DUPES] = STATUS_ATTENTION
     pending_dates = any(r["status"] == "pending" for r in pipe.date_results)
     s[STEP_DATES] = STATUS_ATTENTION if pending_dates else STATUS_DONE
     s[STEP_ENTITY] = STATUS_DONE if pipe.entity_columns else STATUS_TODO
-    s[STEP_RESULT] = STATUS_DONE
-    s[STEP_LOG] = STATUS_DONE
+    s[STEP_RESULT] = STATUS_TODO
+    s[STEP_LOG] = STATUS_TODO
     return s
 
 
@@ -523,8 +582,9 @@ st.set_page_config(
     page_title="Data Cleaner",
     page_icon=":material/cleaning_services:",
     layout="wide",
-    initial_sidebar_state="expanded",  # the sidebar IS the step navigation
+    initial_sidebar_state="auto",  # open on a computer, closed on a phone (it would cover the page)
 )
+st.html(CSS)
 st.session_state.setdefault("dec", default_decisions())
 st.session_state.setdefault("confirmed_header_row", None)
 st.session_state.setdefault("ingest_file_key", None)
@@ -582,15 +642,17 @@ ingest_result = None
 header_ready = False
 header_needs_input = False
 pipe: Optional[Pipeline] = None
+changes = pd.DataFrame()  # every cell the cleaning changed (see compare.py)
+file_rows: list = []      # row number in the user's file, for each data row
 
 sheets: list = []
 if has_file:
     sheets = list_sheets_cached(st.session_state.file_bytes, st.session_state.file_name)
     raw_grid = read_raw_cached(st.session_state.file_bytes, st.session_state.file_name,
                                st.session_state.sheet_name)
-    auto = ingest(raw_grid)
+    auto = ingest_cached(raw_grid)
     if st.session_state.confirmed_header_row is not None:
-        ingest_result = ingest(raw_grid, header_row=st.session_state.confirmed_header_row)
+        ingest_result = ingest_cached(raw_grid, header_row=st.session_state.confirmed_header_row)
         header_ready = True
     elif not auto.needs_user_input:
         ingest_result = auto
@@ -603,6 +665,11 @@ if has_file:
             dec["date_cols"] = suggest_date_columns(ingest_result.data)
         pipe = compute(dec, raw_grid, ingest_result, st.session_state.file_name,
                        st.session_state.sheet_name if len(sheets) > 1 else None)
+        changes = cell_changes(ingest_result.data, pipe.cleaned)
+        # Numbers as Excel shows them, so "row 8" here is row 8 in the file.
+        junk_rows = {i for i, _ in ingest_result.dropped_junk}
+        file_rows = [i + 1 for i in range(ingest_result.header_row + 1, len(raw_grid))
+                     if i not in junk_rows]
         # Persist outputs so any section (and tests) can read the current result.
         st.session_state.cleaned = pipe.cleaned
         st.session_state.audit_log = pipe.audit
@@ -619,491 +686,589 @@ if statuses[dec["active_step"]] == STATUS_LOCKED:
 # Sidebar navigation
 # --------------------------------------------------------------------------- #
 
+def step_note(step: str) -> str:
+    """What was found or done in a step, in two or three words."""
+    if step == STEP_UPLOAD and has_file:
+        return plural(raw_grid.shape[0], "row")
+    if step == STEP_HEADER and header_needs_input:
+        return "needs you"
+    if pipe is None:
+        return ""
+    if step == STEP_HEADER:
+        n = len(ingest_result.dropped_metadata) + len(ingest_result.dropped_junk)
+        return f"{n} removed" if n else "none"
+    if step == STEP_MISSING:
+        return f"{pipe.missing_report.total_missing} found" if pipe.missing_report.total_missing else "none"
+    if step == STEP_DUPES:
+        if pipe.dup_result.duplicate_count == 0:
+            return "none"
+        if dec["dup_strategy_label"] is None:
+            return "needs you"
+        return f"{pipe.dup_removed} removed" if pipe.dup_removed else "all kept"
+    if step == STEP_DATES:
+        if any(r["status"] == "pending" for r in pipe.date_results):
+            return "needs you"
+        return f"{dates_fixed} fixed" if pipe.date_results else "none"
+    if step == STEP_ENTITY:
+        return f"{names_fixed} fixed" if pipe.entity_columns else "optional"
+    if step == STEP_RESULT:
+        return plural(len(pipe.cleaned), "row")
+    return ""
+
+
+dates_fixed = names_fixed = 0
+if pipe is not None and not changes.empty:
+    applied_dates = {r["column"] for r in pipe.date_results if r["applied"] is not None}
+    dates_fixed = int(changes["column"].isin(applied_dates).sum())
+    names_fixed = int((changes["column"].isin(pipe.entity_columns)
+                       & ~changes["column"].isin(applied_dates)).sum())
+
+
+def go_to(step: str) -> None:
+    dec["active_step"] = step
+    st.rerun()
+
+
 with st.sidebar:
-    st.markdown("### :material/cleaning_services: Data Cleaner")
-    st.caption("Upload → diagnose → decide → download. Nothing changes without you.")
-    st.space("small")
-    for step in STEP_ORDER:
-        status = statuses[step]
-        active = dec["active_step"] == step
-        # One full-width button per step with ONE status icon. On the active
-        # step the icon is plain (white on indigo); elsewhere it is colored, so
-        # "done" (green) and "needs your input" (orange) stand out at a glance.
-        icon = STATUS_ICON[status] if active else STATUS_ICON_COLORED[status]
-        if st.button(
-            f"{icon}&nbsp; {SIDEBAR_LABELS[step]}",
-            key=f"nav_{step}",
-            type="primary" if active else "secondary",
-            width="stretch",
-            disabled=status == STATUS_LOCKED,
-        ):
-            dec["active_step"] = step
-            st.rerun()
-    st.space("medium")
-    st.caption(
-        ":material/lock: locked · :material/error: needs input · "
-        ":material/check_circle: done"
-    )
+    st.markdown("### :green[:material/cleaning_services:] Data Cleaner")
+    with st.container(key="steps", gap=None):
+        for group_name, group_steps in STEP_GROUPS:
+            st.space(12)
+            st.caption(group_name)
+            for step in group_steps:
+                status = statuses[step]
+                active = dec["active_step"] == step
+                icon, note = FINISH_ICON.get(step, STATUS_ICON[status]), step_note(step)
+                # The open step sits on solid green, so its icon and note stay
+                # white. Elsewhere color carries the status.
+                if not active:
+                    if status in STATUS_COLOR:
+                        icon = f":{STATUS_COLOR[status]}[{icon}]"
+                    if note:
+                        note = f":{'orange' if status == STATUS_ATTENTION else 'gray'}[{note}]"
+                elif note:
+                    note = f":small[{note}]"
+                if st.button(
+                    f"{icon} {STEP_LABELS[step]} {note}".strip(),
+                    key=f"nav_{step}",
+                    type="primary" if active else "secondary",
+                    width="stretch",
+                    disabled=status == STATUS_LOCKED,
+                ):
+                    go_to(step)
 
 
-def section_header(step: str) -> None:
-    """Render a section title with its status badge for clear hierarchy."""
-    status = statuses[step]
-    st.title(STEP_LABELS[step])
-    if status in STATUS_BADGE:
-        label, color, icon = STATUS_BADGE[status]
-        st.badge(label, color=color, icon=icon)
-    st.space("small")
+def step_heading(step: str) -> None:
+    """Title and the one sentence that says what this step is for."""
+    title, intro = STEP_INTRO[step]
+    st.title(title)
+    st.markdown(intro)
+
+
+def waiting_steps() -> list:
+    return [s for s in STEP_ORDER if statuses[s] == STATUS_ATTENTION]
 
 
 def render_step_footer(step: str) -> None:
-    """Previous/Next buttons in the main content area, mirroring sidebar nav.
+    """Back / Next buttons under the step, mirroring the sidebar.
 
-    Next is disabled when the NEXT step is still locked — i.e. the current
-    step hasn't been completed enough to proceed — reusing the exact same
-    `statuses` (from compute_statuses()) the sidebar already relies on, so the
-    two navigation surfaces can never disagree about what's available.
+    Next is disabled while the next step is locked. It reads the same
+    `statuses` as the sidebar, so the two can never disagree.
     """
     idx = STEP_ORDER.index(step)
-    prev_step = STEP_ORDER[idx - 1] if idx > 0 else None
-    next_step = STEP_ORDER[idx + 1] if idx < len(STEP_ORDER) - 1 else None
+    st.space("small")
+    with st.container(horizontal=True):
+        if idx > 0:
+            prev_step = STEP_ORDER[idx - 1]
+            if st.button(f"Back to {STEP_LABELS[prev_step]}", key="footer_prev"):
+                go_to(prev_step)
+        if idx < len(STEP_ORDER) - 1:
+            next_step = STEP_ORDER[idx + 1]
+            if st.button(f"Next: {STEP_LABELS[next_step]}", key="footer_next",
+                         type="secondary" if step == STEP_RESULT else "primary",
+                         disabled=statuses[next_step] == STATUS_LOCKED):
+                go_to(next_step)
 
-    st.space("large")
-    footer_prev, _, footer_next = st.columns([1, 2, 1])
-    with footer_prev:
-        if prev_step is not None:
-            if st.button(
-                STEP_LABELS[prev_step], icon=":material/arrow_back:",
-                key="footer_prev", width="stretch",
-            ):
-                dec["active_step"] = prev_step
-                st.rerun()
-    with footer_next:
-        if next_step is not None:
-            next_locked = statuses[next_step] == STATUS_LOCKED
-            if st.button(
-                STEP_LABELS[next_step], icon=":material/arrow_forward:",
-                key="footer_next", type="primary", width="stretch",
-                disabled=next_locked,
-            ):
-                dec["active_step"] = next_step
-                st.rerun()
-            if next_locked:
-                st.caption(
-                    f"Complete this step to unlock **{STEP_LABELS[next_step]}**.",
-                    text_alignment="right",
-                )
+
+def with_file_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy of `df` whose row labels are the row numbers in the user's file."""
+    out = df.copy()
+    out.index = pd.Index([file_rows[i] for i in df.index], name="Row")
+    return out
+
+
+def show_table(df: pd.DataFrame, css: Optional[pd.DataFrame] = None, **kwargs) -> None:
+    """A table on screen, optionally with a CSS string per cell."""
+    data = df if css is None else df.style.apply(lambda _: css, axis=None)
+    st.dataframe(data, width="stretch", **kwargs)
+
+
+def raw_view(rows: int, marked: bool) -> None:
+    """The file as uploaded, with Excel-style row numbers. When `marked`, the
+    rows that were taken out are red and the column names are green."""
+    view = raw_grid.head(rows).fillna("")
+    css = None
+    if marked:
+        css = pd.DataFrame("", index=view.index, columns=view.columns)
+        removed = [*ingest_result.dropped_metadata, *(i for i, _ in ingest_result.dropped_junk)]
+        css.loc[css.index.isin(removed)] = CELL_REMOVED
+        css.loc[css.index == ingest_result.header_row] = CELL_NEW + "; font-weight: 700"
+    # Letters across the top and numbers down the side, like the spreadsheet
+    # the person already knows.
+    names = [chr(65 + i) if i < 26 else f"Column {i + 1}" for i in range(view.shape[1])]
+    index = pd.Index([i + 1 for i in view.index], name="Row")
+    view.columns, view.index = names, index
+    if css is not None:
+        css.columns, css.index = names, index
+    show_table(view, css)
+
+
+def header_picker(default: int) -> None:
+    """Let the person say which row has the column names."""
+    choice = st.number_input(
+        "Row with the column names", min_value=1, max_value=len(raw_grid),
+        value=default + 1, step=1, key="header_choice", width=260,
+    )
+    if st.button("Use this row", type="primary", key="header_confirm"):
+        st.session_state.confirmed_header_row = int(choice) - 1
+        st.rerun()
+
+
+def add_name_column(col: str) -> None:
+    """on_click for a suggested column in the Name spellings step."""
+    dec["entity_cols"] = [*dec["entity_cols"], col]
+    st.session_state["w_entity_cols"] = dec["entity_cols"]
+
+
+def merge_every_group(col: str, count: int) -> None:
+    """on_click: tick every clear group in one column at once."""
+    dec["entity_high_merge"][col] = {i: True for i in range(count)}
+    for i in range(count):
+        st.session_state[f"w_entity_high_merge_{col}_{i}"] = True
 
 
 active = dec["active_step"]
+page = st.container(width=1080, key="page")
 
 
 # --------------------------------------------------------------------------- #
 # Sections (only the active one renders)
 # --------------------------------------------------------------------------- #
 
-if active == STEP_UPLOAD:
-    with st.container(border=True):
-        section_header(STEP_UPLOAD)
-        if not has_file:
-            # First screen: say what the app does before asking for a file.
-            st.markdown(
-                "Turn a messy spreadsheet into a clean file, plus a plain-English report "
-                "of every change. **Nothing changes without your OK.**"
-            )
-            for column, (icon, title, text) in zip(st.columns(len(FEATURES)), FEATURES):
-                with column.container(border=True, height="stretch"):
-                    st.markdown(f"{icon} **{title}**")
-                    st.caption(text)
-            st.space("small")
-
-        uploaded = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx"])
+if active == STEP_UPLOAD and not has_file:
+    # First screen. Show the job being done, then ask for a file.
+    with page:
+        st.title("Clean up a messy spreadsheet")
+        st.markdown(
+            "Upload a CSV or Excel file. Data Cleaner finds the usual problems, shows you each "
+            "one, and gives you back a clean file with a report of every change."
+        )
+        st.space(12)
+        upload_col, sample_col = st.columns([3, 2], gap="medium", vertical_alignment="bottom")
+        with upload_col:
+            uploaded = st.file_uploader("Your file", type=["csv", "xlsx"], key="uploader")
+        with sample_col:
+            st.markdown("No file with you? Use a small messy sales report.")
+            sample_clicked = st.button("Try it with sample data", type="primary", key="load_sample")
+        st.space("small")
+        st.markdown("**What it does to a sheet**")
+        st.html(example_sheet())
+        st.caption("Crossed out in red is removed. Green is what the clean file says. "
+                   "You can undo any choice before you download.")
         if uploaded is not None:
             load_file(uploaded.getvalue(), uploaded.name)
+        if sample_clicked:
+            load_file(SAMPLE_PATH.read_bytes(), SAMPLE_PATH.name)
 
-        if has_file:
-            st.success(f"Loaded **{st.session_state.file_name}**.", icon=":material/check_circle:")
-            if len(sheets) > 1:
-                # Workbooks often keep one table per tab (one per team, month,
-                # region...). Cleaning used to read only the first tab.
-                st.selectbox(
-                    f"This workbook has {len(sheets)} sheets. Which one should be cleaned?",
-                    sheets, index=sheets.index(st.session_state.sheet_name),
-                    key="sheet_choice", on_change=switch_sheet,
-                    help="Switching sheets starts that sheet's decisions fresh.",
-                )
-            st.caption(f"{raw_grid.shape[0]} rows × {raw_grid.shape[1]} columns (raw, before header detection).")
-            st.dataframe(raw_grid.head(15), width="stretch")
-            st.caption("Next: confirm the header row in **Header & junk removal**.")
-        else:
-            # No file handy (most people trying the live app): one click loads
-            # the bundled sample, which goes through the exact same steps.
-            button_col, text_col = st.columns([1, 3], vertical_alignment="center")
-            with button_col:
-                if st.button("Try it with sample data", icon=":material/science:",
-                             type="primary", key="load_sample", width="stretch"):
-                    load_file(SAMPLE_PATH.read_bytes(), SAMPLE_PATH.name)
-            text_col.caption(
-                "No file handy? Load a small sales report with title rows, totals, "
-                "mixed date formats, duplicates and company names written several ways."
+
+elif active == STEP_UPLOAD:
+    with page:
+        step_heading(STEP_UPLOAD)
+        st.markdown(f"**{st.session_state.file_name}** has {plural(raw_grid.shape[0], 'row')} and "
+                    f"{plural(raw_grid.shape[1], 'column')}.")
+        if len(sheets) > 1:
+            # Workbooks often keep one table per tab (one per team, month...).
+            st.selectbox(
+                f"This workbook has {len(sheets)} sheets. Which one do you want to clean?",
+                sheets, index=sheets.index(st.session_state.sheet_name),
+                key="sheet_choice", on_change=switch_sheet, width=420,
+                help="Each sheet is cleaned on its own, so switching starts its choices fresh.",
             )
+        raw_view(MAX_PREVIEW_ROWS, marked=False)
+        with st.expander("Use a different file"):
+            uploaded = st.file_uploader("Your file", type=["csv", "xlsx"], key="uploader")
+            if uploaded is not None:
+                load_file(uploaded.getvalue(), uploaded.name)
 
 
 elif active == STEP_HEADER:
-    with st.container(border=True):
-        section_header(STEP_HEADER)
-        auto = ingest(raw_grid)
-
-        if st.session_state.confirmed_header_row is not None:
-            st.success(
-                f"Header confirmed on row {ingest_result.header_row}. "
-                f"Kept {len(ingest_result.data)} data row(s).",
-                icon=":material/check_circle:",
-            )
-            if st.button("Change header row", icon=":material/edit:"):
-                st.session_state.confirmed_header_row = None
-                st.rerun()
-        elif auto.needs_user_input:
-            st.warning(auto.message, icon=":material/error:")
-            st.caption("First rows exactly as uploaded (row numbers on the left):")
-            st.dataframe(raw_grid.head(15), width="stretch")
-            choice = st.number_input(
-                "Which row is the header? (0-based)", min_value=0,
-                max_value=len(raw_grid) - 1, value=0, step=1, key="header_choice_ambiguous",
-            )
-            if st.button("Use this row as the header", type="primary", icon=":material/check:"):
-                st.session_state.confirmed_header_row = int(choice)
-                st.rerun()
+    with page:
+        step_heading(STEP_HEADER)
+        if not header_ready:
+            st.warning("The row with the column names isn't clear in this file. Find it below and "
+                       "enter its row number.", icon=":material/error:")
+            header_picker(default=0)
+            raw_view(MAX_PREVIEW_ROWS, marked=False)
         else:
-            st.success(auto.message, icon=":material/check_circle:")
-            if st.checkbox("The header looks wrong — let me pick it myself",
-                           key="header_override_checkbox"):
-                st.dataframe(raw_grid.head(15), width="stretch")
-                choice = st.number_input(
-                    "Which row is the header? (0-based)", min_value=0,
-                    max_value=len(raw_grid) - 1, value=int(auto.header_row), step=1,
-                    key="header_override_input",
-                )
-                if st.button("Confirm this header row", type="primary", icon=":material/check:"):
-                    st.session_state.confirmed_header_row = int(choice)
-                    st.rerun()
-
-        if header_ready and (ingest_result.dropped_metadata or ingest_result.dropped_junk):
-            with st.expander(
-                f"Removed {len(ingest_result.dropped_metadata)} metadata row(s) and "
-                f"{len(ingest_result.dropped_junk)} junk row(s)",
-                icon=":material/delete_sweep:",
-            ):
-                if ingest_result.dropped_metadata:
-                    st.caption("Metadata rows above the header:")
-                    st.dataframe(raw_grid.loc[ingest_result.dropped_metadata], width="stretch")
-                if ingest_result.dropped_junk:
-                    st.caption("Junk rows within the data:")
-                    idx = [i for i, _ in ingest_result.dropped_junk]
-                    view = raw_grid.loc[idx].copy()
-                    view.columns = [str(c) for c in view.columns]
-                    view["reason"] = [r for _, r in ingest_result.dropped_junk]
-                    st.dataframe(view, width="stretch")
-
-        if header_ready:
-            st.space("small")
-            st.caption("Data after header & junk removal (not the final file yet):")
-            st.dataframe(ingest_result.data.head(15), width="stretch")
+            n_title, n_junk = len(ingest_result.dropped_metadata), len(ingest_result.dropped_junk)
+            found = f"The column names are on **row {ingest_result.header_row + 1}**. "
+            if n_title or n_junk:
+                found += (f"Removed {plural(n_title, 'row')} above them and "
+                          f"{plural(n_junk, 'blank or total row')} below.")
+            else:
+                found += "There were no extra rows to remove."
+            st.success(found, icon=":material/check_circle:")
+            raw_view(MAX_PREVIEW_ROWS, marked=True)
+            st.caption("Red rows are taken out. The green row has the column names. "
+                       "Row numbers match your file.")
+            with st.expander("Wrong row? Choose it yourself"):
+                header_picker(default=ingest_result.header_row)
+                if st.session_state.confirmed_header_row is not None:
+                    if st.button("Go back to automatic", key="header_auto"):
+                        st.session_state.confirmed_header_row = None
+                        st.rerun()
 
 
 elif active == STEP_MISSING:
-    with st.container(border=True):
-        section_header(STEP_MISSING)
+    with page:
+        step_heading(STEP_MISSING)
         mr = pipe.missing_report
         if mr.total_missing == 0:
-            st.success("No missing values detected.", icon=":material/check_circle:")
+            st.success("No missing values. Every cell has something in it.", icon=":material/check_circle:")
         else:
-            st.warning(
-                f"{mr.total_missing} missing value(s) across {len(mr.rows_with_missing)} row(s). "
-                "Blanks, whitespace-only cells, and placeholders like `N/A` / `none` / `-` all count.",
-                icon=":material/error:",
+            n_rows = len(mr.rows_with_missing)
+            st.markdown(f"**{plural(mr.total_missing, 'missing value')}** in {plural(n_rows, 'row')}.")
+            by_col = mr.column_summary[mr.column_summary["missing_count"] > 0]
+            st.dataframe(
+                pd.DataFrame({
+                    "Column": by_col.index.astype(str),
+                    "Missing": by_col["missing_count"].astype(int).to_numpy(),
+                    "Share of the column": by_col["missing_percent"].to_numpy(),
+                }),
+                hide_index=True, width=620,
+                column_config={"Share of the column": st.column_config.ProgressColumn(
+                    min_value=0, max_value=100, format="%.0f%%")},
             )
-            summary = mr.column_summary
-            st.dataframe(summary[summary["missing_count"] > 0], width="stretch")
-            st.caption("Percent shows how much of each column is empty — a quick read on which "
-                       "columns are mostly unusable.")
-            st.caption("Reported only — this version does not fill or drop missing values.")
+            st.space(12)
+            st.markdown("**Rows with something missing**")
+            shown = ingest_result.data.loc[mr.rows_with_missing[:MAX_PREVIEW_ROWS]]
+            css = mr.missing_mask.loc[shown.index].map(lambda missing: CELL_MISSING if missing else "")
+            shown, css = with_file_rows(shown), with_file_rows(css)
+            show_table(shown, css)
+            st.caption("Yellow cells are missing. They stay as they are in the clean file.")
 
 
 elif active == STEP_DUPES:
-    with st.container(border=True):
-        section_header(STEP_DUPES)
-        st.session_state.setdefault("w_dup_scope", dec["dup_scope"])
-        st.segmented_control(
-            "Compare rows on", ["Full row (all columns)", "A subset of columns"],
-            key="w_dup_scope", on_change=sync, args=("dup_scope",),
-            selection_mode="single",
-        )
-        if dec["dup_scope"] == "A subset of columns":
-            st.session_state.setdefault("w_dup_subset", dec["dup_subset"])
-            st.multiselect(
-                "Columns that define a duplicate", list(ingest_result.data.columns),
-                key="w_dup_subset", on_change=sync, args=("dup_subset",),
-            )
-
+    with page:
+        step_heading(STEP_DUPES)
         dup = pipe.dup_result
         if dup.duplicate_count == 0:
-            st.success(f"No duplicate rows detected (comparing {pipe.dup_scope_label}).",
+            st.success("No repeated rows." if pipe.dup_scope_label == "all columns"
+                       else f"No repeated rows when comparing {pipe.dup_scope_label}.",
                        icon=":material/check_circle:")
         else:
-            st.warning(
-                f"{dup.duplicate_count} duplicate row(s) in {len(dup.groups)} group(s), "
-                f"comparing {pipe.dup_scope_label}. Whitespace and casing are ignored.",
-                icon=":material/error:",
-            )
-            with st.expander("See the duplicate groups", icon=":material/content_copy:"):
-                for i, group in enumerate(dup.groups, start=1):
-                    st.caption(f"Group {i} — rows {group}")
-                    st.dataframe(ingest_result.data.loc[group], width="stretch")
+            copies = dup.duplicate_count - len(dup.groups)
+            st.markdown(f"**{plural(len(dup.groups), 'row')}** appear more than once, "
+                        f"which adds {plural(copies, 'extra copy', 'extra copies')}."
+                        if len(dup.groups) > 1 else
+                        f"**1 row** appears more than once, which adds "
+                        f"{plural(copies, 'extra copy', 'extra copies')}.")
             st.session_state.setdefault("w_dup_strategy_label", dec["dup_strategy_label"])
             st.radio(
-                "What should happen to duplicates?",
-                ["Do not remove — report only",
-                 "Keep the first row of each group",
-                 "Keep the last row of each group"],
+                "What should happen to the copies?", list(DUP_CHOICES),
+                format_func=DUP_CHOICES.get, index=None,
                 key="w_dup_strategy_label", on_change=sync, args=("dup_strategy_label",),
             )
-            if pipe.dup_removed:
-                st.caption(f"Will remove {pipe.dup_removed} row(s) from the cleaned file.")
+            # One table with the copies next to each other. Once a choice is
+            # made, the rows that will be removed turn red.
+            order = [i for group in dup.groups for i in group][:MAX_PREVIEW_ROWS]
+            shown = ingest_result.data.loc[order]
+            gone = set(pipe.dup_drop_idx)
+            css = pd.DataFrame("", index=shown.index, columns=shown.columns)
+            css.loc[css.index.isin(gone)] = CELL_REMOVED
+            show_table(with_file_rows(shown), with_file_rows(css))
+            if gone:
+                st.caption(f"Red rows will be removed ({plural(len(gone), 'row')}).")
+            elif dec["dup_strategy_label"] is None:
+                st.caption("Nothing is removed until you choose.")
+        with st.expander("Compare only some columns", expanded=dec["dup_scope"] != "Full row (all columns)"):
+            st.session_state.setdefault("w_dup_scope", dec["dup_scope"])
+            st.segmented_control(
+                "Two rows are the same when these match", ["Full row (all columns)", "A subset of columns"],
+                key="w_dup_scope", on_change=sync, args=("dup_scope",), selection_mode="single",
+                format_func={"Full row (all columns)": "Every column",
+                             "A subset of columns": "Only the columns I pick"}.get,
+            )
+            if dec["dup_scope"] == "A subset of columns":
+                st.session_state.setdefault("w_dup_subset", dec["dup_subset"])
+                st.multiselect(
+                    "Columns to compare", list(ingest_result.data.columns),
+                    key="w_dup_subset", on_change=sync, args=("dup_subset",),
+                    placeholder="Choose columns, like an email or an ID",
+                )
 
 
 elif active == STEP_DATES:
-    with st.container(border=True):
-        section_header(STEP_DATES)
+    with page:
+        step_heading(STEP_DATES)
         st.session_state.setdefault("w_date_cols", dec["date_cols"] or [])
         st.multiselect(
-            "Which columns hold dates? (pre-filled from column names — adjust freely)",
-            list(ingest_result.data.columns), key="w_date_cols",
-            on_change=sync_date_cols,
+            "Columns with dates", list(ingest_result.data.columns), key="w_date_cols",
+            on_change=sync_date_cols, placeholder="Choose columns",
+            help="Filled in from the column names. Add or remove any column.",
         )
         if not dec["date_cols"]:
-            st.caption("No date columns selected.")
+            st.info("No date columns chosen, so no dates will be changed.", icon=":material/info:")
         for r in pipe.date_results:
             col = r["column"]
-            with st.container(border=True):
-                st.markdown(f"**`{col}`**")
-                if r["status"] == "pending":
-                    res = standardize_dates(ingest_result.data[col])
-                    if res.column_order == "conflict":
-                        st.error(
-                            f"`{col}` mixes day-first and month-first values. Pick the order to "
-                            "apply; values that don't fit are flagged, not guessed.",
-                            icon=":material/error:",
-                        )
-                    else:
-                        st.warning(
-                            f"`{col}` is order-ambiguous — `03/04/2026` could be 3 April or "
-                            "March 4. Only you know which.",
-                            icon=":material/error:",
-                        )
-                    st.session_state.setdefault(
-                        f"w_date_order_{col}", dec["date_order"].get(col, _UNDECIDED))
-                    st.radio(
-                        f"Day/month order for `{col}`", [_UNDECIDED, *_ORDER_LABELS.keys()],
-                        key=f"w_date_order_{col}", on_change=sync_map,
-                        args=("date_order", col),
-                    )
-                    st.caption("Left unchanged until you choose.")
+            st.space(12)
+            st.subheader(str(col))
+            if r["status"] == "pending":
+                res = standardize_dates_cached(ingest_result.data[col])
+                if res.column_order == "conflict":
+                    st.warning("Some dates here can only be day first and others can only be month "
+                               "first. Pick how to read the ones that could be either.",
+                               icon=":material/error:")
                 else:
-                    msg = f"Standardized **{r['ok']}** value(s) to `YYYY-MM-DD`"
-                    msg += f"; **{r['flagged']}** could not be parsed and are left as-is." if r["flagged"] else "."
-                    st.success(msg, icon=":material/check_circle:")
-                    if r["status"] == "standardized":
-                        # This column WAS ambiguous and the user picked an order —
-                        # give them a way back to that choice, since there was
-                        # previously no way to undo it once made.
-                        st.caption(f"Order applied: **{r['order']}**.")
-                        if st.button(
-                            "Change this column's date order",
-                            key=f"reset_date_order_{col}", icon=":material/undo:",
-                        ):
-                            reset_date_order(col)
-                            st.rerun()
+                    st.warning("These dates can be read two ways, and nothing in the column settles "
+                               "it. Only you know which one is right.", icon=":material/error:")
+                st.session_state.setdefault(
+                    f"w_date_order_{col}", dec["date_order"].get(col, _UNDECIDED))
+                st.radio(
+                    "In this column, 03/04/2026 means", list(DATE_CHOICES),
+                    format_func=DATE_CHOICES.get, key=f"w_date_order_{col}",
+                    on_change=sync_map, args=("date_order", col),
+                )
+                st.caption("The column stays as it is until you choose.")
+                continue
+
+            before = ingest_result.data[col].fillna("").astype(str)
+            after = r["applied"].fillna("").astype(str)
+            differs = before.index[before != after]
+            msg = f"Standardized **{plural(r['ok'], 'date')}**. "
+            msg += ("They were all written this way already." if not len(differs)
+                    else f"**{len(differs)}** had to be rewritten.")
+            if r["flagged"]:
+                msg += (f" **{r['flagged']}** could not be parsed, so "
+                        f"{'it stays' if r['flagged'] == 1 else 'they stay'} as typed.")
+            st.success(msg, icon=":material/check_circle:")
+            reading = {"dayfirst": "the day comes first, so 03/04 is April 3",
+                       "monthfirst": "the month comes first, so 03/04 is March 4"}.get(r["order"])
+            if r["status"] == "standardized":
+                st.markdown(f"You said {reading}.")
+                # The person picked this order, so give them a way back.
+                if st.button("Change this column's date order", key=f"reset_date_order_{col}"):
+                    reset_date_order(col)
+                    st.rerun()
+            elif reading:
+                st.markdown(f"Other dates in the column show that {reading}.")
+
+            if len(differs):
+                differs = differs[:MAX_PREVIEW_ROWS]
+                pair = pd.DataFrame({"Before": before[differs], "After": after[differs]})
+                css = pd.DataFrame({"Before": CELL_REMOVED, "After": CELL_NEW}, index=pair.index)
+                show_table(with_file_rows(pair), with_file_rows(css))
+            if r["flagged"]:
+                st.markdown("**Could not be read as a date**")
+                unread = r["unread"].fillna("").astype(str).str.strip().replace("", "(empty)")
+                st.html(chips(unread.unique()[:40]))
 
 
 elif active == STEP_ENTITY:
-    with st.container(border=True):
-        section_header(STEP_ENTITY)
-        st.caption(
-            "Optional. Find values that are probably the same entity written differently "
-            "(e.g. `Acme Inc` / `ACME` / `Acme, Inc.`). Grouping is deterministic; AI only "
-            "assists the uncertain middle tier, and only if you turn it on."
-        )
+    with page:
+        step_heading(STEP_ENTITY)
         st.session_state.setdefault("w_entity_cols", dec["entity_cols"])
+        skip = [*(dec["date_cols"] or []), *dec["entity_cols"]]
+        suggestions = suggest_name_columns(ingest_result.data, skip)
+        if suggestions:
+            st.markdown("Worth checking in this file:")
+            with st.container(horizontal=True):
+                for col, n in suggestions:
+                    st.button(f"Check **{col}** ({plural(n, 'name')})", key=f"suggest_{col}",
+                              type="secondary" if pipe.entity_columns else "primary",
+                              on_click=add_name_column, args=(col,))
+        elif not pipe.entity_columns:
+            st.success("No column has a name that looks spelled more than one way. You can still "
+                       "pick a column to check it yourself.", icon=":material/check_circle:")
         st.multiselect(
-            "Which columns hold entity names to match? (add as many as you like)",
-            list(ingest_result.data.columns), key="w_entity_cols",
-            on_change=sync, args=("entity_cols",),
+            "Columns to check", list(ingest_result.data.columns), key="w_entity_cols",
+            on_change=sync, args=("entity_cols",), placeholder="Choose columns",
         )
 
-        # One AI toggle, shared across all reviewed columns.
-        st.session_state.setdefault("w_use_ai", dec["use_ai"])
-        st.checkbox("Use AI to assess ambiguous pairs (optional)",
-                    key="w_use_ai", on_change=sync, args=("use_ai",))
         assessor = None
-        if dec["use_ai"]:
-            try:
-                api_key = resolve_anthropic_api_key()
-                if api_key is None:
-                    raise RuntimeError("ANTHROPIC_API_KEY not found")
-                assessor = make_anthropic_assessor(api_key=api_key)
-            except Exception as exc:
-                st.info(
-                    f"AI assist isn't configured ({type(exc).__name__}) — add "
-                    "ANTHROPIC_API_KEY to `.streamlit/secrets.toml` or the environment "
-                    "and install `anthropic`. Showing the pairs for manual review.",
-                    icon=":material/info:",
-                )
-
-        if not pipe.entity_columns:
-            st.caption("No columns selected.")
-        # Each selected column is reviewed in its own expander. Decisions are keyed
-        # per column, so working one column never touches another's decisions.
+        # Each column is reviewed on its own. Decisions are keyed per column, so
+        # working on one never touches another's.
         for col in pipe.entity_columns:
             matches = pipe.entity_matches_by_col[col]
-            n_high = len(matches.high_confidence_groups)
-            n_amb = len(matches.ambiguous_pairs)
-            with st.expander(f"`{col}` — {n_high} group(s), {n_amb} ambiguous pair(s)",
-                             icon=":material/merge:", expanded=len(pipe.entity_columns) == 1):
-                if not matches.high_confidence_groups:
-                    st.caption("No high-confidence groups found.")
-                for i, group in enumerate(matches.high_confidence_groups):
-                    with st.container(border=True):
-                        st.markdown("**Group:** " + " · ".join(f"`{v}`" for v in group.values))
-                        ck = f"w_entity_high_canon_{col}_{i}"
-                        st.session_state.setdefault(
-                            ck, dec["entity_high_canon"].get(col, {}).get(i, group.canonical_suggestion))
-                        st.selectbox("Merge all of these into", group.values, key=ck,
+            groups, pairs = matches.high_confidence_groups, matches.ambiguous_pairs
+            # Matching ignores spaces around a name, so count that way too.
+            counts = ingest_result.data[col].astype(str).str.strip().value_counts()
+            st.space(12)
+            st.subheader(str(col))
+            if not groups and not pairs:
+                st.success("Every name in this column is spelled one way.", icon=":material/check_circle:")
+                continue
+            if groups:
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.markdown("**Almost certainly the same name.** Tick the ones to combine.")
+                    if len(groups) > 1:
+                        st.button("Combine all of them", key=f"merge_all_{col}",
+                                  on_click=merge_every_group, args=(col, len(groups)))
+            for i, group in enumerate(groups):
+                with st.container(border=True):
+                    spellings, target, tick = st.columns([5, 4, 2], vertical_alignment="bottom")
+                    with spellings:
+                        n_cells = int(sum(counts.get(v, 0) for v in {str(v).strip() for v in group.values}))
+                        st.caption(f"Spelled {len(group.values)} ways in {plural(n_cells, 'row')}")
+                        st.html(chips(group.values))
+                    ck = f"w_entity_high_canon_{col}_{i}"
+                    st.session_state.setdefault(
+                        ck, dec["entity_high_canon"].get(col, {}).get(i, group.canonical_suggestion))
+                    target.selectbox("Write them all as", group.values, key=ck,
                                      on_change=sync_entity_item, args=("entity_high_canon", col, i))
-                        mk = f"w_entity_high_merge_{col}_{i}"
-                        st.session_state.setdefault(
-                            mk, dec["entity_high_merge"].get(col, {}).get(i, False))
-                        st.checkbox("Merge this group", key=mk,
-                                    on_change=sync_entity_item, args=("entity_high_merge", col, i))
+                    mk = f"w_entity_high_merge_{col}_{i}"
+                    st.session_state.setdefault(
+                        mk, dec["entity_high_merge"].get(col, {}).get(i, False))
+                    tick.checkbox("Combine", key=mk,
+                                  on_change=sync_entity_item, args=("entity_high_merge", col, i))
 
-                if matches.ambiguous_pairs:
-                    st.markdown("**Ambiguous pairs — need judgment**")
-                for j, pair in enumerate(matches.ambiguous_pairs):
-                    with st.container(border=True):
-                        if assessor is not None:
-                            cache_key = (col, pair.value_a, pair.value_b)
-                            if cache_key not in st.session_state.entity_ai_cache:
-                                st.session_state.entity_ai_cache[cache_key] = assessor(
-                                    pair.value_a, pair.value_b)
-                            pair.ai_assessment = st.session_state.entity_ai_cache[cache_key]
-                        st.markdown(f"`{pair.value_a}`  vs  `{pair.value_b}` — "
-                                    f"similarity **{pair.score:.0f}**")
-                        if pair.ai_assessment is not None:
-                            verdict = {
-                                AI_LIKELY_SAME: (":material/link: likely the same", "green"),
-                                AI_LIKELY_DIFFERENT: (":material/link_off: likely different", "red"),
-                            }.get(pair.ai_assessment.verdict, (":material/help: unsure", "orange"))
-                            st.caption(f":{verdict[1]}[**AI suggestion (not a fact):** {verdict[0]}] — "
-                                       f"{pair.ai_assessment.rationale}")
-                        rk = f"w_entity_amb_merge_ui_{col}_{j}"
+            if pairs:
+                st.space(12)
+                st.markdown("**Not sure about these.** They look alike but could be different, "
+                            "so they stay separate unless you say so.")
+                # AI is only ever asked about these uncertain pairs.
+                st.session_state.setdefault("w_use_ai", dec["use_ai"])
+                if col == next(c for c in pipe.entity_columns
+                               if pipe.entity_matches_by_col[c].ambiguous_pairs):
+                    st.checkbox("Ask AI for a second opinion", key="w_use_ai",
+                                on_change=sync, args=("use_ai",),
+                                help="The AI only suggests. You still decide.")
+                    if dec["use_ai"]:
+                        try:
+                            api_key = resolve_anthropic_api_key()
+                            if api_key is None:
+                                raise RuntimeError("ANTHROPIC_API_KEY not found")
+                            assessor = make_anthropic_assessor(api_key=api_key)
+                        except Exception:
+                            st.info("AI isn't set up on this copy of the app, so decide these "
+                                    "yourself. To set it up, add ANTHROPIC_API_KEY to the app's "
+                                    "secrets.", icon=":material/info:")
+            for j, pair in enumerate(pairs):
+                with st.container(border=True):
+                    if assessor is not None:
+                        cache_key = (col, pair.value_a, pair.value_b)
+                        if cache_key not in st.session_state.entity_ai_cache:
+                            st.session_state.entity_ai_cache[cache_key] = assessor(
+                                pair.value_a, pair.value_b)
+                        pair.ai_assessment = st.session_state.entity_ai_cache[cache_key]
+                    names, decision = st.columns([5, 6], vertical_alignment="bottom")
+                    with names:
+                        st.caption(f"{pair.score:.0f}% alike")
+                        st.html(chips([pair.value_a, pair.value_b]))
+                    rk = f"w_entity_amb_merge_ui_{col}_{j}"
+                    st.session_state.setdefault(
+                        rk, "Merge them"
+                        if dec["entity_amb_merge"].get(col, {}).get(j) else "Keep separate")
+                    decision.radio(
+                        "Are they the same?", ["Keep separate", "Merge them"], key=rk, horizontal=True,
+                        format_func={"Keep separate": "No, keep separate", "Merge them": "Yes, combine"}.get,
+                        on_change=sync_amb_merge, args=(col, j))
+                    if pair.ai_assessment is not None:
+                        verdict, color = {
+                            AI_LIKELY_SAME: ("probably the same", "green"),
+                            AI_LIKELY_DIFFERENT: ("probably different", "red"),
+                        }.get(pair.ai_assessment.verdict, ("not sure", "orange"))
+                        st.caption(f":{color}[**AI thinks: {verdict}.**] {pair.ai_assessment.rationale}")
+                    if st.session_state.get(rk) == "Merge them":
+                        ak = f"w_entity_amb_canon_{col}_{j}"
                         st.session_state.setdefault(
-                            rk, "Merge them"
-                            if dec["entity_amb_merge"].get(col, {}).get(j) else "Keep separate")
-                        st.radio("Your decision", ["Keep separate", "Merge them"], key=rk,
-                                 horizontal=True, on_change=sync_amb_merge, args=(col, j))
-                        if st.session_state.get(rk) == "Merge them":
-                            ak = f"w_entity_amb_canon_{col}_{j}"
-                            st.session_state.setdefault(
-                                ak, dec["entity_amb_canon"].get(col, {}).get(j, pair.value_a))
-                            st.selectbox("Merge into", [pair.value_a, pair.value_b], key=ak,
-                                         on_change=sync_entity_item, args=("entity_amb_canon", col, j))
+                            ak, dec["entity_amb_canon"].get(col, {}).get(j, pair.value_a))
+                        st.selectbox("Write both as", [pair.value_a, pair.value_b], key=ak, width=360,
+                                     on_change=sync_entity_item, args=("entity_amb_canon", col, j))
 
 
 elif active == STEP_RESULT:
-    with st.container(border=True):
-        section_header(STEP_RESULT)
-        # Every cell that differs from the data after header & junk removal.
-        # The cards, the green highlights and the "What changed" list all come
-        # from this one comparison, so they always agree with each other.
-        changes = cell_changes(ingest_result.data, pipe.cleaned)
-        date_cols = {r["column"] for r in pipe.date_results if r["applied"] is not None}
-        dates_fixed = int(changes["column"].isin(date_cols).sum())
-        names_fixed = int(changes["column"].isin(pipe.entity_columns).sum())
-        junk_removed = len(ingest_result.dropped_metadata) + len(ingest_result.dropped_junk)
+    with page:
+        step_heading(STEP_RESULT)
+        waiting = waiting_steps()
+        if waiting:
+            with st.container(border=True, horizontal=True, vertical_alignment="center"):
+                st.markdown(":orange[:material/error:] **Something still needs you.** "
+                            "You can download now, but those parts are left unchanged.")
+                for s in waiting:
+                    if st.button(f"Go to {STEP_LABELS[s]}", key=f"fix_{s}"):
+                        go_to(s)
+            st.space(12)
 
-        # The whole cleaning at a glance, before any table. Labels are kept
-        # short so the five cards still fit on a laptop screen with the
-        # sidebar open; the (?) tooltips carry the details.
-        cards = st.columns(5)
-        cards[0].metric("Rows kept", pipe.cleaned.shape[0], border=True,
-                        delta=f"of {raw_grid.shape[0]} in your file", delta_color="off", delta_arrow="off",
-                        help="Rows in the cleaned file, out of every row in the file you uploaded.")
-        cards[1].metric("Junk rows", junk_removed, border=True,
-                        help="Removed: title rows above the header, plus blank, subtotal and total rows.")
-        cards[2].metric("Duplicates", pipe.dup_removed, border=True,
-                        help="Duplicate rows removed. Only if you chose to remove them in the Duplicates step.")
-        cards[3].metric("Cells fixed", len(changes), border=True,
-                        help=f"{dates_fixed} date(s) standardized and {names_fixed} name(s) merged.")
-        cards[4].metric("Missing", pipe.missing_report.total_missing, border=True,
-                        help="Missing values found and reported. They are not filled in or deleted.")
+        # Rows in, rows out. The numbers always add up (see ui.row_math).
+        st.html(row_math(
+            total=len(raw_grid), extra=len(raw_grid) - len(ingest_result.data),
+            copies=pipe.dup_removed, kept=len(pipe.cleaned),
+        ))
+        fixed = [plural(dates_fixed, "date")] if dates_fixed else []
+        fixed += [plural(names_fixed, "name")] if names_fixed else []
+        sentence = (" and ".join(fixed) + " rewritten. ") if fixed else "No cells needed changing. "
+        if pipe.missing_report.total_missing:
+            sentence += (f"{plural(pipe.missing_report.total_missing, 'missing value')} found in your "
+                         "file and left as is.")
+        st.markdown(sentence)
 
-        clean_tab, changes_tab = st.tabs([
-            ":material/table_chart: Cleaned file",
-            f":material/compare_arrows: What changed ({len(changes)})",
-        ])
-        with clean_tab:
-            shown = pipe.cleaned.head(MAX_PREVIEW_ROWS)
-            css = highlight_mask(shown, changes).map(lambda changed: CHANGED_CELL_CSS if changed else "")
-            st.dataframe(shown.style.apply(lambda _: css, axis=None), width="stretch")
-            note = "Green cells were changed by the cleaning."
-            if len(pipe.cleaned) > MAX_PREVIEW_ROWS:
-                note += f" Showing the first {MAX_PREVIEW_ROWS} of {len(pipe.cleaned)} rows."
-            st.caption(note + " Download the full file in **Activity log & download**.")
-        with changes_tab:
-            if changes.empty:
-                st.info("No cells have changed yet. Dates you standardize and names you merge "
-                        "will show up here, old value next to new.", icon=":material/info:")
-            else:
-                st.dataframe(
-                    changes, width="stretch", hide_index=True,
-                    column_config={
-                        "row": st.column_config.NumberColumn("Row", format="%d"),
-                        "column": "Column", "before": "Before", "after": "After",
-                    },
-                )
-                st.caption("Rows removed as duplicates aren't listed here. The activity log has them.")
-
-
-elif active == STEP_LOG:
-    with st.container(border=True):
-        section_header(STEP_LOG)
-        st.caption("Every meaningful decision this session, in order. This same log generates "
-                   "the report — the report is just a rendered view of it.")
-        with st.container(border=True):
-            for entry in pipe.audit:
-                st.markdown(f"`{entry.timestamp:%H:%M:%S}` · **{entry.action}** — {entry.summary}")
-
-        st.space("medium")
-        st.subheader("Download")
         stem = st.session_state.file_name.rsplit(".", 1)[0]
         if len(sheets) > 1:
             stem += "_" + str(st.session_state.sheet_name).replace(" ", "_")
         with st.container(horizontal=True):
-            st.download_button("Cleaned CSV", data=to_csv_bytes(pipe.cleaned),
-                               file_name=f"{stem}_cleaned.csv", mime="text/csv",
-                               icon=":material/download:")
-            st.download_button("Cleaned Excel", data=to_excel_bytes(pipe.cleaned),
-                               file_name=f"{stem}_cleaned.xlsx",
+            st.download_button("Download Excel", data=to_excel_bytes(pipe.cleaned),
+                               file_name=f"{stem}_cleaned.xlsx", type="primary",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                icon=":material/download:")
-            st.download_button("Report (Markdown)", data=pipe.report.encode("utf-8"),
+            st.download_button("Download CSV", data=to_csv_bytes(pipe.cleaned),
+                               file_name=f"{stem}_cleaned.csv", mime="text/csv",
+                               icon=":material/download:")
+            st.download_button("Download report", data=pipe.report.encode("utf-8"),
                                file_name=f"{stem}_report.md", mime="text/markdown",
                                icon=":material/description:")
 
-        with st.expander("Preview the report", icon=":material/description:"):
-            st.markdown(pipe.report)
+        st.space(12)
+        clean_tab, changes_tab = st.tabs(["Clean file", f"What changed ({len(changes)})"])
+        with clean_tab:
+            shown = pipe.cleaned.head(MAX_PREVIEW_ROWS)
+            css = highlight_mask(shown, changes).map(lambda changed: CELL_NEW if changed else "")
+            show_table(shown, css, hide_index=True)
+            note = "Green cells were changed. Everything else is exactly as it was in your file."
+            if len(pipe.cleaned) > MAX_PREVIEW_ROWS:
+                note += f" Showing the first {MAX_PREVIEW_ROWS} of {len(pipe.cleaned):,} rows."
+            st.caption(note)
+        with changes_tab:
+            if changes.empty:
+                st.info("No cells have changed. Dates you fix and names you combine show up here, "
+                        "with the old value next to the new one.", icon=":material/info:")
+            else:
+                listed = changes.head(MAX_PREVIEW_ROWS)
+                table = pd.DataFrame({
+                    "Row": [file_rows[i] for i in listed["row"]],
+                    "Column": listed["column"].to_numpy(),
+                    "Before": listed["before"].to_numpy(), "After": listed["after"].to_numpy(),
+                })
+                css = pd.DataFrame("", index=table.index, columns=table.columns)
+                css["Before"], css["After"] = CELL_REMOVED, CELL_NEW
+                show_table(table, css, hide_index=True,
+                           column_config={"Row": st.column_config.NumberColumn(width=60)})
+                note = "Row numbers match your original file."
+                if len(changes) > MAX_PREVIEW_ROWS:
+                    note += f" Showing the first {MAX_PREVIEW_ROWS} of {len(changes):,} changes."
+                st.caption(note)
 
 
-# All branches above converge here regardless of which section rendered, so
-# Previous/Next are available on every step without repeating the call.
-render_step_footer(active)
+elif active == STEP_LOG:
+    with page:
+        step_heading(STEP_LOG)
+        st.markdown("\n".join(f"{n}. {entry.summary}" for n, entry in enumerate(pipe.audit, start=1)))
+        st.space(12)
+        with st.expander("Read the full report"):
+            # The report has its own "#" title; one level down fits this page.
+            st.markdown(pipe.report.replace("\n## ", "\n#### ").replace("# Data-cleaning", "### Data-cleaning", 1))
+
+
+if has_file:
+    with page:
+        render_step_footer(active)

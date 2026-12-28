@@ -47,12 +47,15 @@ def cell_changes(before: pd.DataFrame, after: pd.DataFrame) -> pd.DataFrame:
     new = _as_text(after.loc[rows, cols])
     changed = old.ne(new)
 
-    records = [
-        {"row": i, "column": c, "before": old.at[i, c], "after": new.at[i, c]}
-        for i in rows
-        for c in cols
-        if changed.at[i, c]
-    ]
+    # Positions of the changed cells, in reading order. Finding them with numpy
+    # (instead of looping over every cell) keeps files with 100,000+ rows fast.
+    row_pos, col_pos = changed.to_numpy().nonzero()
+    records = {
+        "row": [rows[i] for i in row_pos],
+        "column": [cols[j] for j in col_pos],
+        "before": old.to_numpy()[row_pos, col_pos],
+        "after": new.to_numpy()[row_pos, col_pos],
+    }
     return pd.DataFrame(records, columns=CHANGE_COLUMNS)
 
 
@@ -63,7 +66,7 @@ def highlight_mask(after: pd.DataFrame, changes: pd.DataFrame) -> pd.DataFrame:
     "what changed" list always agree (both come from `cell_changes`).
     """
     mask = pd.DataFrame(False, index=after.index, columns=after.columns)
-    for row, column in zip(changes["row"], changes["column"]):
-        if row in mask.index and column in mask.columns:
-            mask.at[row, column] = True
+    in_view = changes[changes["row"].isin(mask.index) & changes["column"].isin(mask.columns)]
+    for row, column in zip(in_view["row"], in_view["column"]):
+        mask.at[row, column] = True
     return mask

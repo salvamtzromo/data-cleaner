@@ -123,6 +123,13 @@ def test_apply_merges_only_changes_confirmed_spellings():
     assert list(col) == ["Acme Inc", "ACME", "Acme, Inc.", "Globex"]
 
 
+def test_apply_merges_includes_cells_with_spaces_around_the_name():
+    # These cells were listed in the group but skipped when merging.
+    col = pd.Series(["Acme Inc", " ACME ", " Globex "], name="vendor")
+    merged = apply_merges(col, {"ACME": "Acme Inc", "Acme Inc": "Acme Inc"})
+    assert list(merged) == ["Acme Inc", "Acme Inc", " Globex "]  # Globex wasn't confirmed
+
+
 def test_empty_result_when_fewer_than_two_distinct_values():
     col = pd.Series(["OnlyOne", "OnlyOne"], name="vendor")
     result = find_entity_matches(col)

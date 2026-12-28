@@ -287,7 +287,16 @@ def apply_merges(values: pd.Series, mapping: dict) -> pd.Series:
     """
     if not mapping:
         return values.copy()
-    return values.map(lambda v: mapping.get(v, v) if isinstance(v, str) else v)
+
+    # find_entity_matches compares names without the spaces around them, so its
+    # spellings are trimmed. Look a cell up the same way, otherwise " ACME "
+    # would be shown as part of a group but skipped by the merge.
+    def merged(v):
+        if not isinstance(v, str):
+            return v
+        return mapping.get(v, mapping.get(v.strip(), v))
+
+    return values.map(merged)
 
 
 # --- Optional reference AI assessor (lazily imported) ----------------------- #

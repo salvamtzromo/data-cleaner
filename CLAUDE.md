@@ -57,7 +57,7 @@ The `data_cleaner/` package lives at the **repo root**, directly next to
 
 ## Current status
 
-All four roadmap layers are built and tested (64 tests passing):
+All four roadmap layers are built and tested (84 tests passing):
 
 1. **Cleaning engine** — `dates.py`, `duplicates.py`, `missing.py`, plus
    `ingest.py` (header detection + junk-row removal, runs before everything).

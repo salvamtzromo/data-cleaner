@@ -39,7 +39,7 @@ def build_report(audit: AuditLog) -> str:
     if source:
         lines.append(
             f"Raw file: **{source.details['rows']} rows × "
-            f"{source.details['cols']} columns** (before header detection)."
+            f"{source.details['cols']} columns**."
         )
         lines.append("")
 
@@ -54,22 +54,21 @@ def build_report(audit: AuditLog) -> str:
 
 
 def _render_header(lines: list, audit: AuditLog) -> None:
-    lines.append("## Header & junk detection")
+    lines.append("## Extra rows")
     entry = audit.first(ACTION_HEADER)
     if entry is None:
         lines.append("Not recorded.")
     else:
         d = entry.details
         lines.append(
-            f"Header located on raw row **{d['header_row']}**. "
-            f"Removed **{d['metadata_removed']}** metadata row(s) above it and "
-            f"**{len(d['junk'])}** junk row(s) (blank separators / "
-            "subtotal-total summary rows) from within the data."
+            f"Column names found on row **{d['header_row'] + 1}** of the file. "
+            f"Removed **{d['metadata_removed']}** title row(s) above it and "
+            f"**{len(d['junk'])}** blank or total row(s) from within the data."
         )
         if d["junk"]:
             lines.append("")
             for idx, reason in d["junk"]:
-                lines.append(f"- Raw row {idx}: {reason}")
+                lines.append(f"- Row {idx + 1}: {reason}")
     lines.append("")
 
 
@@ -93,14 +92,13 @@ def _render_missing(lines: list, audit: AuditLog) -> None:
             lines.append(f"| {col['name']} | {col['count']} | {col['percent']}% |")
         lines.append("")
         lines.append(
-            "_Missing values were reported only — none were filled or dropped "
-            "in this version._"
+            "_Missing values are only reported. None were filled in or deleted._"
         )
     lines.append("")
 
 
 def _render_duplicates(lines: list, audit: AuditLog) -> None:
-    lines.append("## Duplicate rows")
+    lines.append("## Duplicates")
     entry = audit.first(ACTION_DUPLICATES)
     if entry is None or entry.details["count"] == 0:
         scope = entry.details["scope"] if entry else "all columns"
@@ -108,7 +106,7 @@ def _render_duplicates(lines: list, audit: AuditLog) -> None:
     else:
         d = entry.details
         lines.append(
-            f"Detected **{d['count']}** row(s) in **{d['groups']}** group(s), "
+            f"Found **{d['groups']}** row(s) that appear more than once (**{d['count']}** rows in total), "
             f"comparing {d['scope']} (whitespace and letter-casing ignored for "
             "comparison)."
         )
@@ -126,7 +124,7 @@ def _render_duplicates(lines: list, audit: AuditLog) -> None:
 
 
 def _render_dates(lines: list, audit: AuditLog) -> None:
-    lines.append("## Date standardization")
+    lines.append("## Dates")
     entries = audit.for_action(ACTION_DATE)
     if not entries:
         lines.append("No columns were selected for date standardization.")
@@ -137,8 +135,8 @@ def _render_dates(lines: list, audit: AuditLog) -> None:
         lines.append(f"### `{d['column']}`")
         if d["status"] == "pending":
             lines.append(
-                "**Left unchanged** — the column is order-ambiguous and no "
-                "day/month order was chosen, so nothing was guessed."
+                "**Left unchanged.** It isn't clear if the day or the month comes first "
+                "and no order was chosen, so nothing was guessed."
             )
         else:
             prefix = (
@@ -161,7 +159,7 @@ def _render_dates(lines: list, audit: AuditLog) -> None:
 
 
 def _render_entities(lines: list, audit: AuditLog) -> None:
-    lines.append("## Fuzzy entity matching")
+    lines.append("## Name spellings")
     entries = audit.for_action(ACTION_ENTITY)
     if not entries:
         lines.append("Not run (no column selected).")
@@ -171,10 +169,9 @@ def _render_entities(lines: list, audit: AuditLog) -> None:
             d = entry.details
             total = d["high_merged"] + d["ambiguous_merged"]
             lines.append(
-                f"Scanned column `{d['column']}`. Merged "
-                f"**{d['high_merged']}** high-confidence group(s) and "
-                f"**{d['ambiguous_merged']}** ambiguous pair(s) — "
-                f"{total} merge decision(s) total, all user-confirmed."
+                f"Checked column `{d['column']}` and combined the spellings of **{total}** name(s): "
+                f"**{d['high_merged']}** clear match(es) and "
+                f"**{d['ambiguous_merged']}** uncertain one(s), all user-confirmed."
             )
     lines.append("")
 

@@ -65,7 +65,7 @@ def test_unparseable_date_value_is_reported_even_when_column_order_is_clean():
     assert any("1" in m and "could not be parsed" in m for m in live)
 
     # The downloadable report must ALSO mention it — the part that was broken.
-    date_section = _report(at).split("## Date standardization")[1].split("## Result")[0]
+    date_section = _report(at).split("## Dates")[1].split("## Result")[0]
     assert "1" in date_section
     assert "could not be parsed" in date_section
     assert "signup_date" in date_section
@@ -81,7 +81,7 @@ def test_clean_column_with_no_flagged_values_still_reports_ok_count():
     _goto(at, "dates")
 
     assert not at.exception
-    date_section = _report(at).split("## Date standardization")[1].split("## Result")[0]
+    date_section = _report(at).split("## Dates")[1].split("## Result")[0]
     assert "Standardized **2** value(s)" in date_section
     assert "could not be parsed" not in date_section
 
@@ -116,8 +116,8 @@ def test_entity_matching_merges_confirmed_group_into_cleaned_output():
     assert cleaned_vendor[3] == "Acme Consulting"
     assert cleaned_vendor[4] == "Globex"
 
-    entity_section = _report(at).split("## Fuzzy entity matching")[1].split("## Result")[0]
-    assert "Merged **1** high-confidence group(s)" in entity_section
+    entity_section = _report(at).split("## Name spellings")[1].split("## Result")[0]
+    assert "**1** clear match(es)" in entity_section
     assert "user-confirmed" in entity_section
 
 
@@ -236,7 +236,7 @@ def test_entity_merge_on_one_column_survives_reviewing_a_second_column():
     assert vendor[3] == "Globex" and category[3] == "Wholesale"  # untouched
 
     # The report records BOTH columns (one entry each).
-    entity_section = _report(at).split("## Fuzzy entity matching")[1].split("## Result")[0]
+    entity_section = _report(at).split("## Name spellings")[1].split("## Result")[0]
     assert "`vendor`" in entity_section
     assert "`category`" in entity_section
 
@@ -449,3 +449,51 @@ def test_app_recovers_when_the_server_still_has_old_package_code_in_memory(monke
         assert not at.exception
     finally:
         sys.modules.update(before)
+
+
+def _sample(at: AppTest) -> AppTest:
+    at.run()
+    at.button(key="load_sample").click()
+    at.run()
+    return at
+
+
+def test_choosing_to_keep_duplicates_counts_as_a_decision():
+    # "Keep every copy" used to look the same as "not decided yet", so the step
+    # asked for input forever.
+    at = _sample(AppTest.from_file(str(APP_PATH), default_timeout=60))
+    _goto(at, "duplicates")
+    assert at.radio(key="w_dup_strategy_label").value is None
+    assert "needs you" in at.button(key="nav_duplicates").label
+
+    at.radio(key="w_dup_strategy_label").set_value("Do not remove — report only")
+    at.run()
+    assert not at.exception
+    assert "all kept" in at.button(key="nav_duplicates").label
+    assert len(at.session_state["cleaned"]) == 12
+
+
+def test_name_step_suggests_the_right_column_and_combines_every_group():
+    at = _sample(AppTest.from_file(str(APP_PATH), default_timeout=60))
+    _goto(at, "entity")
+    suggested = [b.key for b in at.button if str(b.key).startswith("suggest_")]
+    assert suggested == ["suggest_customer"]  # not IDs, dates, regions or amounts
+
+    at.button(key="suggest_customer").click()
+    at.run()
+    at.button(key="merge_all_customer").click()
+    at.run()
+    assert not at.exception
+    customers = set(at.session_state["cleaned"]["customer"])
+    assert len(customers) == 6  # Acme, Beta, Gamma, Delta Ltd, Echo, Delta Logistics
+    assert {"Delta Ltd", "Delta Logistics"} <= customers  # the unsure pair stays apart
+
+
+def test_changes_are_listed_with_the_row_numbers_of_the_uploaded_file():
+    at = _sample(AppTest.from_file(str(APP_PATH), default_timeout=60))
+    _goto(at, "result")
+    assert not at.exception
+    listed = next(d.value for d in at.dataframe if "Before" in d.value.columns)
+    first = listed.iloc[0]
+    # Order 1001 is on row 6 of demo_sales.csv, below the titles and header.
+    assert (first["Row"], first["Before"], first["After"]) == (6, "03/04/2026", "2026-04-03")

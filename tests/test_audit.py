@@ -94,8 +94,8 @@ def test_report_reflects_every_action_in_the_log():
     assert "messy.csv" in report
     assert "12 rows × 4 columns" in report
     # Header / junk.
-    assert "Header located on raw row **4**" in report
-    assert "Raw row 7: blank separator row" in report
+    assert "Column names found on row **5**" in report
+    assert "Row 8: blank separator row" in report
     # Missing.
     assert "Detected **3** missing values" in report
     assert "| email | 3 | 25.0% |" in report
@@ -106,8 +106,8 @@ def test_report_reflects_every_action_in_the_log():
     assert "Order used: **dayfirst**" in report
     assert "could not be parsed" in report  # flagged=1
     # Entities.
-    assert "Scanned column `vendor`" in report
-    assert "Merged **1** high-confidence group(s)" in report
+    assert "Checked column `vendor`" in report
+    assert "**1** clear match(es)" in report
     # Result.
     assert "Cleaned file: **4 rows × 4 columns**" in report
 
