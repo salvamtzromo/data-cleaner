@@ -2,7 +2,7 @@
 
 **An AI-assisted web app that automatically diagnoses and cleans messy CSV/Excel files** — inconsistent dates, duplicate rows, missing values, and inconsistent entity names (e.g. "Acme Inc" vs "ACME") — with a human confirming every real decision.
 
-🔗 **[Try it live →](https://salvador-data-cleaner.streamlit.app)**  ·  🧪 75 passing tests  ·  🐍 Python · Pandas · Streamlit
+🔗 **[Try it live →](https://salvador-data-cleaner.streamlit.app)**  ·  🧪 76 passing tests  ·  🐍 Python · Pandas · Streamlit
 
 ![Data Cleaner demo](docs/demo.gif)
 
@@ -44,5 +44,5 @@ Deterministic code does all exact, rule-based work (format standardization, exac
 | `data_cleaner/entity_matching.py` | Groups spellings of the same name with rapidfuzz; AI only weighs in on the ambiguous middle tier |
 | `data_cleaner/compare.py` | Compares the data before and after cleaning, cell by cell, for the before/after view |
 | `data_cleaner/audit.py`, `report.py` | The activity log, and the plain-English report generated from it |
-| `tests/` | 75 pytest tests, including runs of the full app with Streamlit's AppTest |
+| `tests/` | 76 pytest tests, including runs of the full app with Streamlit's AppTest |
 

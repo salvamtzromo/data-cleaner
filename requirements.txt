@@ -13,7 +13,7 @@ numpy>=1.24          # imported directly by dates.py (np.datetime64 handling).
 openpyxl>=3.1        # lets pandas read/write .xlsx (Excel) files
 
 # UI
-streamlit>=1.30      # the web app that wraps the cleaning pipeline
+streamlit>=1.52      # the web app that wraps the cleaning pipeline (1.52+ for the result cards)
 
 # Fuzzy entity matching (deterministic, fast, C-backed)
 rapidfuzz>=3.0       # string similarity scoring for "Acme Inc" vs "ACME"

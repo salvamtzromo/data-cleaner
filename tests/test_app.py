@@ -428,3 +428,24 @@ def test_excel_with_two_sheets_lets_you_pick_which_one_to_clean():
     assert not at.exception
     assert at.session_state["cleaned"]["name"].tolist() == ["Cam Diaz", "Dee Park", "Eli Ford"]
     assert "(sheet: Tennis)" in _report(at)
+
+
+def test_app_recovers_when_the_server_still_has_old_package_code_in_memory(monkeypatch):
+    # After a deploy, Streamlit runs the new app.py while Python may still hold
+    # the previous data_cleaner modules. That crashed the live app with
+    # "cannot import name 'list_sheets'". Recreate an outdated module and check
+    # that the app reloads the package instead of crashing.
+    import sys
+
+    import data_cleaner
+    from data_cleaner import ingest as ingest_module
+
+    monkeypatch.setattr(data_cleaner, "_source_stamp", "from an older deploy", raising=False)
+    monkeypatch.delattr(ingest_module, "list_sheets")
+    before = {n: m for n, m in sys.modules.items() if n.split(".")[0] == "data_cleaner"}
+    try:
+        at = AppTest.from_file(str(APP_PATH), default_timeout=60)
+        at.run()
+        assert not at.exception
+    finally:
+        sys.modules.update(before)

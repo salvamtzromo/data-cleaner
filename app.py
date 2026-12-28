@@ -30,12 +30,35 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
 import streamlit as st
+
+
+def _reload_updated_package() -> None:
+    """Forget the loaded data_cleaner modules if their files changed on disk.
+
+    Streamlit re-reads app.py on every run, but Python keeps imported modules
+    in memory. After a deploy, the server can end up running the NEW app.py
+    against the OLD data_cleaner, which crashes with an ImportError until
+    someone reboots the app. Comparing the files' timestamps with the ones seen
+    when the package was loaded lets the app pick up the new code by itself.
+    """
+    package = Path(__file__).resolve().parent / "data_cleaner"
+    stamp = tuple(sorted((f.name, f.stat().st_mtime_ns) for f in package.glob("*.py")))
+    loaded = sys.modules.get("data_cleaner")
+    if loaded is not None and getattr(loaded, "_source_stamp", None) != stamp:
+        for name in [m for m in sys.modules if m.split(".")[0] == "data_cleaner"]:
+            sys.modules.pop(name, None)
+    import data_cleaner
+    data_cleaner._source_stamp = stamp
+
+
+_reload_updated_package()
 
 from data_cleaner.audit import (
     ACTION_DATE,
